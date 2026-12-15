@@ -240,6 +240,105 @@ Content-Type: application/json
 - Missing zone: `"Zone is required for Feedback Team role (e.g. West, North, South, East, Central)."`
 - Missing centres: `"Centres are required for Feedback Team role (must assign at least 1 pre-K centre)."`
 
+### 6.6 Bulk Importing Feedback Team Members (`POST /api/users/bulk-import-feedback-team`)
+Works the same way as the RSO / BM bulk imports. Allowed for Central, or any user granted `users.bulk_import`.
+
+Send **either** a spreadsheet **or** JSON:
+
+**Option A: Excel / CSV upload** (`multipart/form-data`, field name `file`, `.xlsx` / `.xls` / `.csv`, max 5 MB). The first sheet is read and the first row must be headers:
+
+| Zone | Centres | Cluster | Name | Email | Username | Password | Mobile No | Permissions |
+|---|---|---|---|---|---|---|---|---|
+| West | Bandra Centre, Juhu Centre | Mumbai Cluster | Neha Joshi | neha@lighthouse.com | ft_neha | Password@123 | 9876543212 | incidents.update |
+| West | Bandra Centre | | Amit Rao | amit@lighthouse.com | ft_amit | Password@123 | 9876543213 | |
+
+```http
+POST /api/users/bulk-import-feedback-team
+Authorization: Bearer <central_admin_token>
+Content-Type: multipart/form-data
+
+file=<feedback_team.xlsx>
+```
+
+**Option B: JSON body** (array in `rows`, `feedbackTeamList` or `data`, or a raw array):
+```json
+{
+  "rows": [
+    {
+      "Zone": "West",
+      "Centres": "Bandra Centre, Juhu Centre",
+      "Cluster": "Mumbai Cluster",
+      "Name": "Neha Joshi",
+      "Email": "neha@lighthouse.com",
+      "Username": "ft_neha",
+      "Password": "Password@123",
+      "Mobile No": "9876543212",
+      "Permissions": "incidents.update"
+    }
+  ]
+}
+```
+
+**Columns** (headers are case-insensitive):
+
+| Column | Required | Accepted header names | Notes |
+|---|:---:|---|---|
+| Zone | ✅ | `Zone`, `Zone Name` | |
+| Centres | ✅ | `Centres`, `Centre`, `Centers`, `Center`, `Centre Name(s)`, `School(s)` | Comma or semicolon separated. The same centre can appear in many rows (no 1-per-centre limit). |
+| Cluster | ❌ | `Cluster`, `Cluster Name` | |
+| Name | ✅ | `Name`, `Feedback Team Member`, `Feedback Team`, `Feedback Member`, `Member Name` | |
+| Email | ✅ | `Email`, `Email ID`, `Email Address` | |
+| Username | ✅ | `Username`, `User Name` | |
+| Password | ✅ | `Password`, `Pass` | |
+| Mobile No | ✅ | `Mobile No`, `Mobile`, `Phone`, `Contact No` | |
+| Permissions | ❌ | `Permissions`, `Permission` | Comma-separated keys from [Section 13.1](#131-permission-catalog). **Central only**: if a non-Central importer fills this column, that row fails. |
+
+**Response** (HTTP `201` if at least one row was created, `400` if every row failed). Each row succeeds or fails on its own:
+```json
+{
+  "success": true,
+  "message": "Bulk Feedback Team import completed: 1 created, 1 failed.",
+  "summary": { "totalRows": 2, "createdCount": 1, "failedCount": 1 },
+  "created": [
+    {
+      "row": 2,
+      "id": "6660ab...",
+      "name": "Neha Joshi",
+      "username": "ft_neha",
+      "email": "neha@lighthouse.com",
+      "phone": "9876543212",
+      "role": "Feedback Team",
+      "zone": "West",
+      "zones": ["West"],
+      "cluster": "Mumbai Cluster",
+      "clusters": ["Mumbai Cluster"],
+      "centres": ["Bandra Centre", "Juhu Centre"],
+      "permissions": ["incidents.update"],
+      "isActive": true
+    }
+  ],
+  "failed": [
+    {
+      "row": 3,
+      "username": "ft_amit",
+      "email": "amit@lighthouse.com",
+      "centres": "Bandra Centre",
+      "reason": "Username '@ft_amit' is already taken."
+    }
+  ]
+}
+```
+`row` is the spreadsheet row number (header = row 1) for file uploads, or the 1-based array position for JSON.
+
+**Row failure reasons** (show these to the user per row):
+- `Missing required field(s): Zone, Centres, ...`
+- `Username '@x' is already taken.` / `Email 'x' is already registered.` (also caught for duplicates within the same file)
+- `Username or email belongs to a soft-deleted account (restore it instead).`
+- `Invalid permission(s): ...`
+- `Only Central administrators can grant permissions (remove the Permissions column).`
+
+The whole import is recorded in the audit log as `USER_BULK_IMPORT_FEEDBACK_TEAM`.
+
 ---
 
 ## 7. Explaining the Curl Request & Exact Field Validation
@@ -335,7 +434,7 @@ If multiple fields are missing (e.g. both `email` and `phone`):
 - **Listing Users (`GET /api/users`):** Central Admin and National Head can view all provisioned users, including their plain-text decrypted passwords.
 - **Updating Users (`PUT /api/users/:id`):** Central Admin can update name, email, password, role, zone, cluster, centres, and active status.
 - **Reporting Incidents (`POST /api/add-incident`):** Any authenticated user logs an incident in their centre; Case ID (`INC-YYYYMMDD-XXXX`) and SLA deadline are generated automatically.
-- **Feedback Team:** add `"Feedback Team"` to role dropdowns and role filters. Hide incident edit / status / close buttons for Feedback Team unless their `permissions` include `incidents.update` (or `incidents.close_any` for closing).
+- **Feedback Team:** add `"Feedback Team"` to role dropdowns and role filters. Bulk upload uses `POST /api/users/bulk-import-feedback-team` (see [Section 6.6](#66-bulk-importing-feedback-team-members-post-apiusersbulk-import-feedback-team)). Hide incident edit / status / close buttons for Feedback Team unless their `permissions` include `incidents.update` (or `incidents.close_any` for closing).
 - **Permission management screen:** Central-only. Uses `GET /api/permissions`, `GET /api/users/:id/permissions`, `PUT /api/users/:id/permissions` (see [Section 13](#13-per-user-permission-system-central-admin-grants)).
 - **Always handle HTTP 403:** the backend is the source of truth. Hiding buttons is only for UX; show the returned `message` if a 403 occurs.
 
@@ -582,7 +681,7 @@ Central Admin can give **any user of any role** (AOM, BM, RSO, National Head, Fe
 | `users.delete` | Users | Soft-delete / restore users and view the deleted list (`DELETE /api/users/:id`, `PUT /api/users/:id/restore`, `GET /api/users/deleted`). |
 | `users.status` | Users | Activate / deactivate / unlock (`PUT /api/users/:id/status`, `PUT /api/users/:id/unlock`). |
 | `users.reset_password` | Users | Reset other users' passwords without their old password (`PUT /api/users/:id/reset-password`, `POST /auth/reset-password` with `userId`). |
-| `users.bulk_import` | Users | Bulk import RSOs / BMs (`POST /api/users/bulk-import-rso`, `POST /api/users/bulk-import-bm`). |
+| `users.bulk_import` | Users | Bulk import RSOs / BMs / Feedback Team (`POST /api/users/bulk-import-rso`, `POST /api/users/bulk-import-bm`, `POST /api/users/bulk-import-feedback-team`). |
 | `zones.manage` | Master Data | Create / edit / delete / restore / bulk import zones, view deleted zones. |
 | `clusters.manage` | Master Data | Create / edit / delete / restore / bulk import clusters, view deleted clusters. |
 | `centres.manage` | Master Data | Create / edit / delete / restore centres, view deleted centres. |

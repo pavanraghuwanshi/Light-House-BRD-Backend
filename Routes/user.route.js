@@ -4,6 +4,7 @@ import {
   createUser,
   bulkImportRSO,
   bulkImportBM,
+  bulkImportFeedbackTeam,
   getUsers,
   getDeletedUsers,
   updateUser,
@@ -41,6 +42,9 @@ router.post("/users/bulk-import-rso", authenticateUser, upload.single("file"), b
 
 // FR-1.4: Bulk Import BMs via Excel/CSV or JSON (Central Admin Only)
 router.post("/users/bulk-import-bm", authenticateUser, upload.single("file"), bulkImportBM);
+
+// Bulk Import Feedback Team members via Excel/CSV or JSON (Central Admin, or 'users.bulk_import' grant)
+router.post("/users/bulk-import-feedback-team", authenticateUser, upload.single("file"), bulkImportFeedbackTeam);
 
 // FR-1.4: List Users (Central & National Head)
 router.get("/users", authenticateUser, getUsers);

@@ -1577,6 +1577,247 @@ export const bulkImportBM = async (req, res) => {
 };
 
 /**
+ * Bulk Import Feedback Team members (Central Admin, or users granted 'users.bulk_import')
+ * Accepts either:
+ * - Multipart Excel/CSV file (`file` field: .xlsx, .xls, .csv)
+ * - JSON body (`rows`, `feedbackTeamList`, `data`, or raw array)
+ *
+ * Expected fields / columns:
+ * - Zone (required)
+ * - Centres (required; comma-separated. Any number of Feedback Team members per centre)
+ * - Cluster (optional)
+ * - Name / Feedback Team Member (required)
+ * - Email (required)
+ * - Username (required)
+ * - Password (required)
+ * - Mobile No (required)
+ * - Permissions (optional; comma-separated keys, applied only when the importer is Central)
+ */
+export const bulkImportFeedbackTeam = async (req, res) => {
+  try {
+    if (!canPerform(req.user, PERMISSIONS.USERS_BULK_IMPORT)) {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import Feedback Team accounts (or users granted 'users.bulk_import').",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "feedbackTeamList",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No Feedback Team rows found to import.",
+      });
+    }
+
+    const requesterIsCentral = isCentralUser(req.user);
+
+    const existingUsers = await User.find({})
+      .select("username email originalUsername originalEmail isDeleted")
+      .lean();
+
+    const activeUsernames = new Set();
+    const activeEmails = new Set();
+    const deletedUsernames = new Set();
+    const deletedEmails = new Set();
+
+    for (const u of existingUsers) {
+      if (u.isDeleted) {
+        if (u.username) deletedUsernames.add(u.username.toLowerCase());
+        if (u.originalUsername) deletedUsernames.add(u.originalUsername.toLowerCase());
+        if (u.email) deletedEmails.add(u.email.toLowerCase());
+        if (u.originalEmail) deletedEmails.add(u.originalEmail.toLowerCase());
+      } else {
+        if (u.username) activeUsernames.add(u.username.toLowerCase());
+        if (u.email) activeEmails.add(u.email.toLowerCase());
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawZone = pickRowField(norm, ["zone", "zone name", "zonename"]);
+      const rawCentres = pickRowField(norm, [
+        "centres",
+        "centre",
+        "centers",
+        "center",
+        "centre name",
+        "centre names",
+        "school",
+        "schools",
+      ]);
+      const rawCluster = pickRowField(norm, ["cluster", "cluster name", "clustername"]);
+      const rawName = pickRowField(norm, [
+        "feedback team member",
+        "feedback team",
+        "feedback member",
+        "member name",
+        "name",
+      ]);
+      const rawEmail = pickRowField(norm, ["email", "email id", "email address"]);
+      const rawUsername = pickRowField(norm, ["username", "user name"]);
+      const rawPassword = pickRowField(norm, ["password", "pass"]);
+      const rawMobile = pickRowField(norm, [
+        "mobile no",
+        "mobile no.",
+        "mobile",
+        "phone",
+        "mobileno",
+        "mobile_no",
+        "contact no",
+      ]);
+      const rawPermissions = pickRowField(norm, ["permissions", "permission"]);
+
+      const cleanZone = rawZone !== undefined ? String(rawZone).trim() : "";
+      const parsedCentres = parseDelimitedList(rawCentres);
+      const cleanCluster = rawCluster !== undefined ? String(rawCluster).trim() : "";
+      const cleanName = rawName !== undefined ? String(rawName).trim() : "";
+      const cleanEmail = rawEmail !== undefined ? String(rawEmail).trim().toLowerCase() : "";
+      const cleanUsername = rawUsername !== undefined ? String(rawUsername).trim().toLowerCase() : "";
+      const cleanPassword = rawPassword !== undefined ? String(rawPassword).trim() : "";
+      const cleanMobile = rawMobile !== undefined ? String(rawMobile).trim() : "";
+
+      const rowInfo = {
+        row: rowNum,
+        username: cleanUsername || "",
+        email: cleanEmail || "",
+        centres: parsedCentres.join(", "),
+      };
+
+      const missingFields = [];
+      if (!cleanZone) missingFields.push("Zone");
+      if (parsedCentres.length === 0) missingFields.push("Centres");
+      if (!cleanName) missingFields.push("Name");
+      if (!cleanEmail) missingFields.push("Email");
+      if (!cleanUsername) missingFields.push("Username");
+      if (!cleanPassword) missingFields.push("Password");
+      if (!cleanMobile) missingFields.push("Mobile No");
+
+      if (missingFields.length > 0) {
+        failed.push({ ...rowInfo, reason: `Missing required field(s): ${missingFields.join(", ")}.` });
+        continue;
+      }
+
+      // Optional permissions column: only Central may grant permissions
+      let rowPermissions = [];
+      if (rawPermissions !== undefined) {
+        if (!requesterIsCentral) {
+          failed.push({ ...rowInfo, reason: "Only Central administrators can grant permissions (remove the Permissions column)." });
+          continue;
+        }
+        const sanitized = sanitizePermissions(rawPermissions);
+        if (sanitized.error) {
+          failed.push({ ...rowInfo, reason: sanitized.error });
+          continue;
+        }
+        rowPermissions = sanitized.permissions;
+      }
+
+      if (activeUsernames.has(cleanUsername)) {
+        failed.push({ ...rowInfo, reason: `Username '@${cleanUsername}' is already taken.` });
+        continue;
+      }
+
+      if (activeEmails.has(cleanEmail)) {
+        failed.push({ ...rowInfo, reason: `Email '${cleanEmail}' is already registered.` });
+        continue;
+      }
+
+      if (deletedUsernames.has(cleanUsername) || deletedEmails.has(cleanEmail)) {
+        failed.push({
+          ...rowInfo,
+          reason: "Username or email belongs to a soft-deleted account (restore it instead).",
+        });
+        continue;
+      }
+
+      try {
+        const newUser = new User({
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          phone: cleanMobile,
+          password: encrypt(cleanPassword),
+          role: PREK_ROLES.FEEDBACK_TEAM,
+          zone: cleanZone,
+          zones: [cleanZone],
+          cluster: cleanCluster || undefined,
+          clusters: cleanCluster ? [cleanCluster] : [],
+          centres: parsedCentres,
+          permissions: rowPermissions,
+          permissionsUpdatedAt: rowPermissions.length > 0 ? new Date() : null,
+          permissionsUpdatedBy: rowPermissions.length > 0 ? req.user?.id || null : null,
+          isActive: true,
+        });
+
+        await newUser.save();
+
+        activeUsernames.add(cleanUsername);
+        activeEmails.add(cleanEmail);
+
+        created.push({
+          row: rowNum,
+          id: newUser._id,
+          name: newUser.name,
+          username: newUser.username,
+          email: newUser.email,
+          phone: newUser.phone,
+          role: newUser.role,
+          zone: newUser.zone,
+          zones: newUser.zones,
+          cluster: newUser.cluster || "",
+          clusters: newUser.clusters,
+          centres: newUser.centres,
+          permissions: newUser.permissions || [],
+          isActive: newUser.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({ ...rowInfo, reason: rowErr.message || "Failed to create Feedback Team member." });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "USER_BULK_IMPORT_FEEDBACK_TEAM",
+      entityType: "User",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk Feedback Team import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("BULK IMPORT FEEDBACK TEAM ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
  * FR-1.4: List Provisioned Users
  * - Central & National Head: All users across all zones (with decrypted passwords)
  * - RSO: Staff strictly within their own assigned zone (co-RSOs in the same zone, BMs, AOMs; NEVER other zones)
