@@ -8,6 +8,7 @@ import {
   escapeRegex,
   hasZoneAccess,
   hasClusterAccess,
+  normalizeZonesList,
   normalizeClustersList,
   buildZoneRegexList,
 } from "../Utils/roleResolver.js";
@@ -358,7 +359,7 @@ export const bulkImportClusters = async (req, res) => {
 export const getClusters = async (req, res) => {
   try {
     const scope = getUserScope(req);
-    const { zone, search, isActive, unassigned } = req.query;
+    const { zone, zones, search, isActive, unassigned } = req.query;
     const andConditions = [{ isDeleted: false }];
 
     // Strict Zone / Cluster Isolation for RSO, BM, AOM
@@ -391,8 +392,11 @@ export const getClusters = async (req, res) => {
       andConditions.push({ isActive: isActive === "true" || isActive === true });
     }
 
-    if (zone && String(zone).trim().toLowerCase() !== "all") {
-      andConditions.push({ zone: { $regex: `^${escapeRegex(String(zone).trim())}$`, $options: "i" } });
+    const requestedZones = normalizeZonesList(zone, zones).filter(
+      (z) => z.toLowerCase() !== "all"
+    );
+    if (requestedZones.length > 0) {
+      andConditions.push({ zone: { $in: buildZoneRegexList(requestedZones) } });
     }
 
     if (search && String(search).trim()) {
@@ -422,7 +426,9 @@ export const getClusters = async (req, res) => {
     const bmMap = new Map();
     activeBMs.forEach((bm) => {
       normalizeClustersList(bm.cluster, bm.clusters).forEach((cName) => {
-        bmMap.set(cName.toLowerCase(), {
+        const key = cName.toLowerCase();
+        if (!bmMap.has(key)) bmMap.set(key, []);
+        bmMap.get(key).push({
           id: bm._id,
           name: bm.name,
           username: bm.username,
@@ -457,7 +463,8 @@ export const getClusters = async (req, res) => {
       .lean();
 
     let enrichedClusters = clusters.map((c) => {
-      const assignedBM = bmMap.get(c.name.toLowerCase()) || null;
+      const assignedBMs = bmMap.get(c.name.toLowerCase()) || [];
+      const assignedBM = assignedBMs[0] || null;
       let centresInCluster = clusterCentresMap.get(c.name.toLowerCase()) || [];
 
       // Strict peer isolation for AOM: only see own assigned centres (never peer AOM centres)
@@ -487,7 +494,8 @@ export const getClusters = async (req, res) => {
       return {
         ...c,
         assignedBM,
-        isAssigned: !!assignedBM,
+        assignedBMs,
+        isAssigned: assignedBMs.length > 0,
         centreCount: centresInCluster.length,
         centres: centresInCluster,
         aomCount: aomsInCluster.length,
@@ -550,9 +558,9 @@ export const getClusterById = async (req, res) => {
       }
     }
 
-    // Active BM assigned to this cluster
+    // Active BM(s) assigned to this cluster
     const clusterNameRegex = { $regex: `^${escapeRegex(cluster.name)}$`, $options: "i" };
-    const assignedBM = await User.findOne({
+    const assignedBMList = await User.find({
       role: PREK_ROLES.BM,
       $or: [{ cluster: clusterNameRegex }, { clusters: clusterNameRegex }],
       isActive: true,
@@ -560,6 +568,13 @@ export const getClusterById = async (req, res) => {
     })
       .select("name username email phone zone")
       .lean();
+    const formattedBMs = assignedBMList.map((bm) => ({
+      id: bm._id,
+      name: bm.name,
+      username: bm.username,
+      email: bm.email,
+      phone: bm.phone || "",
+    }));
 
     // Centres in this cluster (strictly scoped to own centres for AOM)
     const centreFilter = {
@@ -605,15 +620,8 @@ export const getClusterById = async (req, res) => {
       success: true,
       data: {
         ...cluster,
-        assignedBM: assignedBM
-          ? {
-              id: assignedBM._id,
-              name: assignedBM.name,
-              username: assignedBM.username,
-              email: assignedBM.email,
-              phone: assignedBM.phone || "",
-            }
-          : null,
+        assignedBM: formattedBMs[0] || null,
+        assignedBMs: formattedBMs,
         centreCount: centres.length,
         centres,
         aomCount: supervisedAOMs.length,

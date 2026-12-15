@@ -90,6 +90,60 @@ const resolveNationalHeadZones = async (nationalHeadId) => {
   );
 };
 
+const isClusterOverlapConfirmed = (body) => {
+  const val =
+    body?.confirmClusterOverlap ??
+    body?.forceAssignCluster ??
+    body?.confirmMultiBM;
+  return val === true || val === "true";
+};
+
+const findBmClusterConflicts = async (clustersList, excludeUserId = null) => {
+  if (!Array.isArray(clustersList) || clustersList.length === 0) return null;
+  const clusterRegexes = buildZoneRegexList(clustersList);
+  const query = {
+    role: PREK_ROLES.BM,
+    $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
+    isActive: true,
+    isDeleted: { $ne: true },
+  };
+  if (excludeUserId) {
+    query._id = { $ne: excludeUserId };
+  }
+  const conflictingBMs = await User.find(query)
+    .select("name username cluster clusters")
+    .lean();
+  if (conflictingBMs.length === 0) return null;
+
+  const overlappingClusters = new Set();
+  const formattedBMs = conflictingBMs.map((bm) => {
+    const bmClusters = normalizeClustersList(bm.cluster, bm.clusters);
+    const overlap = clustersList.filter((c) =>
+      bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
+    );
+    overlap.forEach((c) => overlappingClusters.add(c));
+    return {
+      id: bm._id,
+      name: bm.name,
+      username: bm.username,
+      cluster: bm.cluster,
+      clusters: bmClusters,
+      overlappingClusters: overlap,
+    };
+  });
+
+  const overlapList = Array.from(overlappingClusters);
+  const primaryConflict = formattedBMs[0];
+  return {
+    overlappingClusters: overlapList,
+    conflictingBM: primaryConflict,
+    conflictingBMs: formattedBMs,
+    message: `Cluster '${overlapList.join(", ")}' is already managed by ${formattedBMs
+      .map((b) => `${b.name} (@${b.username})`)
+      .join(", ")}. Do you also want to assign this BM to the same cluster?`,
+  };
+};
+
 const invalidateAuthCacheIds = (...ids) => {
   if (!authCache || !authCache.del) return;
   ids.forEach((id) => {
@@ -806,31 +860,20 @@ export const createUser = async (req, res) => {
         });
       }
 
-      // 1-BM-per-cluster exclusivity rule: Ensure only one active BM manages each cluster
-      const clusterRegexes = buildZoneRegexList(assignedClusters);
-      const conflictingBM = await User.findOne({
-        role: PREK_ROLES.BM,
-        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
-        isActive: true,
-        isDeleted: { $ne: true },
-      }).select("name username cluster clusters");
-
-      if (conflictingBM) {
-        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
-        const overlap = assignedClusters.filter((c) =>
-          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
-        );
-        return res.status(400).json({
-          success: false,
-          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${overlap.join(", ") || cleanCluster}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
-          conflictingBM: {
-            id: conflictingBM._id,
-            name: conflictingBM.name,
-            username: conflictingBM.username,
-            cluster: conflictingBM.cluster,
-            clusters: bmClusters,
-          },
-        });
+      // Check if another active BM already manages any of these clusters; require explicit confirmation to proceed
+      if (!isClusterOverlapConfirmed(req.body)) {
+        const conflict = await findBmClusterConflicts(assignedClusters);
+        if (conflict) {
+          return res.status(409).json({
+            success: false,
+            requiresConfirmation: true,
+            conflictType: "CLUSTER_HAS_EXISTING_BM",
+            message: conflict.message,
+            overlappingClusters: conflict.overlappingClusters,
+            conflictingBM: conflict.conflictingBM,
+            conflictingBMs: conflict.conflictingBMs,
+          });
+        }
       }
     }
 
@@ -1084,6 +1127,7 @@ export const bulkImportRSO = async (req, res) => {
       }
     }
 
+    const allowClusterOverlap = isClusterOverlapConfirmed(req.body);
     const created = [];
     const failed = [];
     const affectedNhIds = new Set();
@@ -1348,6 +1392,7 @@ export const bulkImportBM = async (req, res) => {
       }
     }
 
+    const allowClusterOverlap = isClusterOverlapConfirmed(req.body);
     const created = [];
     const failed = [];
 
@@ -1406,14 +1451,17 @@ export const bulkImportBM = async (req, res) => {
         continue;
       }
 
-      const conflictingCluster = parsedClusters.find((c) => activeBmClusters.has(c.toLowerCase()));
+      const conflictingCluster = !allowClusterOverlap
+        ? parsedClusters.find((c) => activeBmClusters.has(c.toLowerCase()))
+        : null;
       if (conflictingCluster) {
         failed.push({
           row: rowNum,
           username: cleanUsername,
           email: cleanEmail,
           cluster: parsedClusters.join(", "),
-          reason: `Cluster '${conflictingCluster}' is already managed by BM @${activeBmClusters.get(conflictingCluster.toLowerCase())}.`,
+          requiresConfirmation: true,
+          reason: `Cluster '${conflictingCluster}' is already managed by BM @${activeBmClusters.get(conflictingCluster.toLowerCase())}. Confirm overlap (confirmClusterOverlap=true) to also assign this BM.`,
         });
         continue;
       }
@@ -1855,29 +1903,22 @@ export const updateUser = async (req, res) => {
       }
     }
 
-    // 1-BM-per-cluster exclusivity rule: Ensure only one active BM manages each cluster
+    // Check if another active BM already manages any of these clusters; require explicit confirmation to proceed
     const hasClusterUpdate = cluster !== undefined || clusters !== undefined;
     const updatedClusters = hasClusterUpdate
       ? normalizeClustersList(cluster, clusters)
       : normalizeClustersList(user.cluster, user.clusters);
-    if (targetRole === PREK_ROLES.BM && updatedClusters.length > 0) {
-      const clusterRegexes = buildZoneRegexList(updatedClusters);
-      const conflictingBM = await User.findOne({
-        role: PREK_ROLES.BM,
-        _id: { $ne: user._id },
-        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
-        isActive: true,
-        isDeleted: { $ne: true },
-      }).select("name username cluster clusters");
-
-      if (conflictingBM) {
-        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
-        const overlap = updatedClusters.filter((c) =>
-          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
-        );
-        return res.status(400).json({
+    if (targetRole === PREK_ROLES.BM && updatedClusters.length > 0 && !isClusterOverlapConfirmed(req.body)) {
+      const conflict = await findBmClusterConflicts(updatedClusters, user._id);
+      if (conflict) {
+        return res.status(409).json({
           success: false,
-          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${overlap.join(", ") || updatedClusters[0]}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
+          requiresConfirmation: true,
+          conflictType: "CLUSTER_HAS_EXISTING_BM",
+          message: conflict.message,
+          overlappingClusters: conflict.overlappingClusters,
+          conflictingBM: conflict.conflictingBM,
+          conflictingBMs: conflict.conflictingBMs,
         });
       }
     }
@@ -2622,38 +2663,23 @@ export const restoreUser = async (req, res) => {
       }
     }
 
-    // 3. Conflict Check: If BM, check cluster exclusivity against other active BMs
+    // 3. Conflict Check: If BM, check if cluster already has another active BM; require confirmation to proceed
     const targetClusters =
       req.body.cluster !== undefined || req.body.clusters !== undefined
         ? normalizeClustersList(req.body.cluster, req.body.clusters)
         : normalizeClustersList(user.cluster, user.clusters);
 
-    if (user.role === PREK_ROLES.BM && targetClusters.length > 0) {
-      const clusterRegexes = buildZoneRegexList(targetClusters);
-      const conflictingBM = await User.findOne({
-        role: PREK_ROLES.BM,
-        _id: { $ne: user._id },
-        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
-        isActive: true,
-        isDeleted: { $ne: true },
-      }).select("name username cluster clusters");
-
-      if (conflictingBM) {
-        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
-        const overlap = targetClusters.filter((c) =>
-          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
-        );
+    if (user.role === PREK_ROLES.BM && targetClusters.length > 0 && !isClusterOverlapConfirmed(req.body)) {
+      const conflict = await findBmClusterConflicts(targetClusters, user._id);
+      if (conflict) {
         return res.status(409).json({
           success: false,
-          message: `Cannot restore BM with original cluster '${overlap.join(", ") || targetClusters[0]}': Cluster is already managed by active BM ${conflictingBM.name} (@${conflictingBM.username}). Please reassign or update cluster allocation first.`,
-          conflictType: "CLUSTER_ALLOCATION_CONFLICT",
-          conflictingBM: {
-            id: conflictingBM._id,
-            name: conflictingBM.name,
-            username: conflictingBM.username,
-            cluster: conflictingBM.cluster,
-            clusters: bmClusters,
-          },
+          requiresConfirmation: true,
+          conflictType: "CLUSTER_HAS_EXISTING_BM",
+          message: conflict.message,
+          overlappingClusters: conflict.overlappingClusters,
+          conflictingBM: conflict.conflictingBM,
+          conflictingBMs: conflict.conflictingBMs,
         });
       }
     }
