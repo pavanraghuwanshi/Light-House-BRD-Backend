@@ -11,6 +11,11 @@ import {
   buildZoneRegexList,
 } from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import {
+  normalizeRowKeys,
+  pickRowField,
+  extractBulkRows,
+} from "../Utils/bulkImportHelper.js";
 
 /**
  * Pre-K Centre / School Master Controller
@@ -158,6 +163,279 @@ export const createCentre = async (req, res) => {
     });
   } catch (err) {
     console.error("CREATE CENTRE ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// POST /api/centres/bulk-import - Bulk Import Centres / Schools via Excel/CSV or JSON (Central Admin Only)
+export const bulkImportCentres = async (req, res) => {
+  try {
+    const requesterRole = normalizePrekRole(req.user?.role);
+    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import centres/schools.",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "centres",
+      "centers",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No centre rows found to import.",
+      });
+    }
+
+    const [activeZones, existingCentres] = await Promise.all([
+      Zone.find({ isDeleted: false }).select("name code").lean(),
+      Centre.find({}).select("name code isDeleted").lean(),
+    ]);
+
+    const hasZoneMaster = activeZones.length > 0;
+    const zoneByKey = new Map();
+    for (const z of activeZones) {
+      if (z.name) zoneByKey.set(z.name.toLowerCase().trim(), z.name);
+      if (z.code) zoneByKey.set(z.code.toLowerCase().trim(), z.name);
+    }
+
+    const activeNames = new Set();
+    const activeCodes = new Set();
+    const deletedNames = new Set();
+    const deletedCodes = new Set();
+
+    for (const c of existingCentres) {
+      if (c.isDeleted) {
+        if (c.name) deletedNames.add(c.name.toLowerCase());
+        if (c.code) deletedCodes.add(c.code.toUpperCase());
+      } else {
+        if (c.name) activeNames.add(c.name.toLowerCase());
+        if (c.code) activeCodes.add(c.code.toUpperCase());
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawName = pickRowField(norm, [
+        "name",
+        "centre",
+        "center",
+        "centre name",
+        "center name",
+        "centrename",
+        "centername",
+        "school",
+        "school name",
+        "schoolname",
+      ]);
+      const rawCode = pickRowField(norm, [
+        "code",
+        "centre code",
+        "center code",
+        "centrecode",
+        "centercode",
+        "school code",
+        "schoolcode",
+      ]);
+      const rawZone = pickRowField(norm, ["zone", "zone name", "zonename"]);
+      const rawState = pickRowField(norm, ["state", "state name", "statename"]);
+      const rawCity = pickRowField(norm, ["city", "city name", "cityname"]);
+      const rawAddress = pickRowField(norm, ["address", "street", "street address", "location"]);
+      const rawPincode = pickRowField(norm, [
+        "pincode",
+        "pin code",
+        "pin",
+        "zip",
+        "zipcode",
+        "postal code",
+        "postalcode",
+      ]);
+      const rawCluster = pickRowField(norm, ["cluster", "cluster name", "clustername"]);
+      const rawPhone = pickRowField(norm, [
+        "contactphone",
+        "contact phone",
+        "contact_phone",
+        "phone",
+        "mobile",
+        "mobile no",
+        "mobileno",
+        "phone number",
+        "phonenumber",
+      ]);
+      const rawEmail = pickRowField(norm, [
+        "contactemail",
+        "contact email",
+        "contact_email",
+        "email",
+        "email id",
+        "emailid",
+      ]);
+      const rawStatus = pickRowField(norm, ["isactive", "is active", "is_active", "status"]);
+
+      const centreName = rawName !== undefined ? String(rawName).trim() : "";
+      const centreCode = rawCode !== undefined ? String(rawCode).trim().toUpperCase() : "";
+      const rawZoneStr = rawZone !== undefined ? String(rawZone).trim() : "";
+      const centreState = rawState !== undefined ? String(rawState).trim() : "";
+
+      const missing = [];
+      if (!centreName) missing.push("Name");
+      if (!centreCode) missing.push("Code");
+      if (!rawZoneStr) missing.push("Zone");
+      if (!centreState) missing.push("State");
+
+      if (missing.length > 0) {
+        failed.push({
+          row: rowNum,
+          name: centreName,
+          code: centreCode,
+          zone: rawZoneStr,
+          state: centreState,
+          reason: `Missing required field(s): ${missing.join(", ")}.`,
+        });
+        continue;
+      }
+
+      let centreZone = rawZoneStr;
+      if (hasZoneMaster) {
+        const canonicalZone = zoneByKey.get(rawZoneStr.toLowerCase());
+        if (!canonicalZone) {
+          failed.push({
+            row: rowNum,
+            name: centreName,
+            code: centreCode,
+            zone: rawZoneStr,
+            state: centreState,
+            reason: `Zone '${rawZoneStr}' is not a registered administrative zone in Zone Master.`,
+          });
+          continue;
+        }
+        centreZone = canonicalZone;
+      }
+
+      if (activeNames.has(centreName.toLowerCase())) {
+        failed.push({
+          row: rowNum,
+          name: centreName,
+          code: centreCode,
+          zone: centreZone,
+          state: centreState,
+          reason: `Centre with name '${centreName}' already exists.`,
+        });
+        continue;
+      }
+
+      if (activeCodes.has(centreCode)) {
+        failed.push({
+          row: rowNum,
+          name: centreName,
+          code: centreCode,
+          zone: centreZone,
+          state: centreState,
+          reason: `Centre with code '${centreCode}' already exists.`,
+        });
+        continue;
+      }
+
+      if (deletedNames.has(centreName.toLowerCase()) || deletedCodes.has(centreCode)) {
+        failed.push({
+          row: rowNum,
+          name: centreName,
+          code: centreCode,
+          zone: centreZone,
+          state: centreState,
+          reason: `Centre/school '${centreName}' (${centreCode}) exists in trash. Restore it instead of creating a duplicate.`,
+        });
+        continue;
+      }
+
+      let isActiveVal = true;
+      if (rawStatus !== undefined) {
+        const s = String(rawStatus).trim().toLowerCase();
+        if (s === "false" || s === "inactive" || s === "0") {
+          isActiveVal = false;
+        }
+      }
+
+      try {
+        const centre = new Centre({
+          name: centreName,
+          code: centreCode,
+          zone: centreZone,
+          state: centreState,
+          city: rawCity !== undefined ? String(rawCity).trim() : "",
+          address: rawAddress !== undefined ? String(rawAddress).trim() : "",
+          pincode: rawPincode !== undefined ? String(rawPincode).trim() : "",
+          cluster: rawCluster !== undefined ? String(rawCluster).trim() : "",
+          contactPhone: rawPhone !== undefined ? String(rawPhone).trim() : "",
+          contactEmail: rawEmail !== undefined ? String(rawEmail).trim() : "",
+          isActive: isActiveVal,
+        });
+
+        await centre.save();
+
+        activeNames.add(centreName.toLowerCase());
+        activeCodes.add(centreCode);
+
+        created.push({
+          row: rowNum,
+          id: centre._id,
+          name: centre.name,
+          code: centre.code,
+          zone: centre.zone,
+          state: centre.state,
+          city: centre.city || "",
+          cluster: centre.cluster || "",
+          isActive: centre.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          name: centreName,
+          code: centreCode,
+          zone: centreZone,
+          state: centreState,
+          reason: rowErr.message || "Failed to create centre.",
+        });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "CENTRE_BULK_IMPORT",
+      entityType: "Centre",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk centre import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("BULK IMPORT CENTRES ERROR:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };
