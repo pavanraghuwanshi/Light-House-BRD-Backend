@@ -1,11 +1,131 @@
+import mongoose from "mongoose";
 import User from "../Models/user.js";
 import Centre from "../Models/centre.js";
+import Cluster from "../Models/cluster.js";
 import jwt from "jsonwebtoken";
 import { comparePassword, encrypt, decrypt } from "../Utils/crypto.js";
 import authCache from "../Utils/authCache.js";
 import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
-import { escapeRegex } from "../Utils/roleResolver.js";
+import {
+  escapeRegex,
+  normalizeZonesList,
+  normalizeClustersList,
+  buildZoneRegexList,
+} from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import {
+  extractBulkRows,
+  normalizeRowKeys,
+  parseDelimitedList,
+  pickRowField,
+} from "../Utils/bulkImportHelper.js";
+
+/**
+ * Resolves and validates a National Head user reference for RSO assignment.
+ */
+const resolveNationalHeadRef = async (nationalHeadInput) => {
+  if (
+    nationalHeadInput === undefined ||
+    nationalHeadInput === null ||
+    String(nationalHeadInput).trim() === ""
+  ) {
+    return { nationalHeadId: null, nationalHeadUser: null };
+  }
+
+  const rawId =
+    typeof nationalHeadInput === "object"
+      ? nationalHeadInput._id || nationalHeadInput.id
+      : nationalHeadInput;
+  const cleanId = String(rawId || "").trim();
+
+  if (!mongoose.Types.ObjectId.isValid(cleanId)) {
+    return { error: `Invalid nationalHead user ID: '${cleanId}'.` };
+  }
+
+  const nhUser = await User.findOne({
+    _id: cleanId,
+    role: PREK_ROLES.NATIONAL_HEAD,
+    isActive: true,
+    isDeleted: { $ne: true },
+  })
+    .select("name username email role")
+    .lean();
+
+  if (!nhUser) {
+    return {
+      error: `National Head not found or inactive for ID '${cleanId}'. Please provide an active National Head user ID.`,
+    };
+  }
+
+  return { nationalHeadId: nhUser._id, nationalHeadUser: nhUser };
+};
+
+/**
+ * Resolves the union of zones from all active RSOs assigned to a National Head.
+ */
+const resolveNationalHeadZones = async (nationalHeadId) => {
+  if (!nationalHeadId) return [];
+  const assignedRSOs = await User.find({
+    role: PREK_ROLES.RSO,
+    nationalHead: nationalHeadId,
+    isActive: true,
+    isDeleted: { $ne: true },
+  })
+    .select("zone zones")
+    .lean();
+
+  return normalizeZonesList(
+    null,
+    assignedRSOs.flatMap((r) => normalizeZonesList(r.zone, r.zones))
+  );
+};
+
+const invalidateAuthCacheIds = (...ids) => {
+  if (!authCache || !authCache.del) return;
+  ids.forEach((id) => {
+    if (id) authCache.del(id.toString());
+  });
+};
+
+/**
+ * Builds the hierarchical MongoDB filter for a National Head:
+ * - RSOs explicitly assigned to this National Head
+ * - BMs & AOMs in any zone covered by those RSOs (matching by user zone(s) OR cluster(s) in those zones)
+ */
+const buildNationalHeadHierarchyCondition = async (nhId, nhZones) => {
+  const zonesList = Array.isArray(nhZones) ? nhZones : [];
+  if (zonesList.length === 0) {
+    return { role: PREK_ROLES.RSO, nationalHead: nhId };
+  }
+
+  const zoneRegexes = buildZoneRegexList(zonesList);
+  const clustersInZones = await Cluster.find({
+    zone: { $in: zoneRegexes },
+    isDeleted: false,
+  })
+    .select("name")
+    .lean();
+  const clusterNames = clustersInZones.map((c) => c.name).filter(Boolean);
+
+  const bmAomScopeOr = [{ zone: { $in: zoneRegexes } }, { zones: { $in: zoneRegexes } }];
+  if (clusterNames.length > 0) {
+    const clusterRegexes = buildZoneRegexList(clusterNames);
+    bmAomScopeOr.push(
+      { cluster: { $in: clusterRegexes } },
+      { clusters: { $in: clusterRegexes } }
+    );
+  }
+
+  return {
+    $or: [
+      { role: PREK_ROLES.RSO, nationalHead: nhId },
+      {
+        role: { $in: [PREK_ROLES.BM, PREK_ROLES.AOM] },
+        $or: bmAomScopeOr,
+      },
+    ],
+  };
+};
 
 /**
  * FR-1.1, FR-1.2, FR-1.5, FR-1.6: Pre-K User Login Controller
@@ -130,14 +250,25 @@ export const loginUser = async (req, res) => {
     user.lastLoginAt = new Date();
     await user.save();
 
+    const isNationalHead = user.role === PREK_ROLES.NATIONAL_HEAD;
+    const userZones = isNationalHead
+      ? await resolveNationalHeadZones(user._id)
+      : normalizeZonesList(user.zone, user.zones);
+    const primaryZone = isNationalHead ? (userZones[0] || "") : (user.zone || userZones[0] || "");
+    const userClusters = normalizeClustersList(user.cluster, user.clusters);
+    const primaryCluster = user.cluster || userClusters[0] || "";
+
     const tokenPayload = {
       id: user._id,
       name: user.name,
       username: user.username,
       email: user.email,
       role: user.role,
-      zone: user.zone,
-      cluster: user.cluster,
+      zone: primaryZone,
+      zones: userZones,
+      scopedToNationalHead: isNationalHead,
+      cluster: primaryCluster,
+      clusters: userClusters,
       centres: user.centres,
       loginAccess: true,
     };
@@ -169,7 +300,7 @@ export const loginUser = async (req, res) => {
       userRole: user.role,
       action: "LOGIN_SUCCESS",
       entityType: "Auth",
-      details: { role: user.role, zone: user.zone },
+      details: { role: user.role, zone: primaryZone, zones: userZones },
     });
 
     // Set secure httpOnly cookie
@@ -191,8 +322,10 @@ export const loginUser = async (req, res) => {
       role: user.role,
       username: user.username,
       name: user.name,
-      zone: user.zone,
-      cluster: user.cluster,
+      zone: primaryZone,
+      zones: userZones,
+      cluster: primaryCluster,
+      clusters: userClusters,
       centres: user.centres,
     });
   } catch (error) {
@@ -397,14 +530,25 @@ export const refreshTokenHandler = async (req, res) => {
       });
     }
 
+    const isNationalHead = user.role === PREK_ROLES.NATIONAL_HEAD;
+    const userZones = isNationalHead
+      ? await resolveNationalHeadZones(user._id)
+      : normalizeZonesList(user.zone, user.zones);
+    const primaryZone = isNationalHead ? (userZones[0] || "") : (user.zone || userZones[0] || "");
+    const userClusters = normalizeClustersList(user.cluster, user.clusters);
+    const primaryCluster = user.cluster || userClusters[0] || "";
+
     const tokenPayload = {
       id: user._id,
       name: user.name,
       username: user.username,
       email: user.email,
       role: user.role,
-      zone: user.zone,
-      cluster: user.cluster,
+      zone: primaryZone,
+      zones: userZones,
+      scopedToNationalHead: isNationalHead,
+      cluster: primaryCluster,
+      clusters: userClusters,
       centres: user.centres,
       loginAccess: true,
     };
@@ -500,7 +644,11 @@ export const createUser = async (req, res) => {
       password,
       role,
       zone,
+      zones,
+      nationalHead,
+      nationalHeadId,
       cluster,
+      clusters,
       centres,
     } = req.body;
 
@@ -534,8 +682,10 @@ export const createUser = async (req, res) => {
     }
 
     // 3. BRD v1.1 Hierarchy Scoping Validations
-    const cleanZone = zone && typeof zone === "string" ? zone.trim() : "";
-    const cleanCluster = cluster && typeof cluster === "string" ? cluster.trim() : "";
+    const assignedZones = normalizeZonesList(zone, zones);
+    const cleanZone = assignedZones[0] || "";
+    const assignedClusters = normalizeClustersList(cluster, clusters);
+    const cleanCluster = assignedClusters[0] || "";
     const assignedCentres = Array.isArray(centres)
       ? centres.map((c) => String(c).trim()).filter(Boolean)
       : centres && typeof centres === "string" && centres.trim()
@@ -583,40 +733,63 @@ export const createUser = async (req, res) => {
           message: "Zone is required for BM role (e.g. West, North, South, East, Central).",
         });
       }
-      if (!cleanCluster) {
+      if (assignedClusters.length === 0) {
         return res.status(400).json({
           success: false,
-          message: "Cluster is required for BM role (e.g. Mumbai Cluster, Pune Cluster, Delhi Cluster).",
+          message: "At least one cluster is required for BM role (e.g. Mumbai Cluster, Pune Cluster, Delhi Cluster).",
         });
       }
 
       // 1-BM-per-cluster exclusivity rule: Ensure only one active BM manages each cluster
+      const clusterRegexes = buildZoneRegexList(assignedClusters);
       const conflictingBM = await User.findOne({
         role: PREK_ROLES.BM,
-        cluster: { $regex: `^${cleanCluster}$`, $options: "i" },
+        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
         isActive: true,
         isDeleted: { $ne: true },
-      }).select("name username cluster");
+      }).select("name username cluster clusters");
 
       if (conflictingBM) {
+        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
+        const overlap = assignedClusters.filter((c) =>
+          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
+        );
         return res.status(400).json({
           success: false,
-          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${cleanCluster}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
+          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${overlap.join(", ") || cleanCluster}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
           conflictingBM: {
             id: conflictingBM._id,
             name: conflictingBM.name,
             username: conflictingBM.username,
             cluster: conflictingBM.cluster,
+            clusters: bmClusters,
           },
         });
       }
-    } else if (normalizedRole === PREK_ROLES.RSO) {
-      if (!cleanZone) {
+    }
+
+    let assignedNationalHeadId = null;
+    let assignedNationalHeadUser = null;
+    if (normalizedRole === PREK_ROLES.RSO) {
+      if (assignedZones.length === 0) {
         return res.status(400).json({
           success: false,
-          message: "Zone is required for RSO role (e.g. West, North, South, East, Central).",
+          message: "At least one zone is required for RSO role (e.g. West, North, South, East, Central).",
         });
       }
+      const nhInput = nationalHead !== undefined ? nationalHead : nationalHeadId;
+      if (nhInput === undefined || nhInput === null || String(nhInput).trim() === "") {
+        return res.status(400).json({
+          success: false,
+          message: "National Head is required for RSO role.",
+        });
+      }
+      const resolved = await resolveNationalHeadRef(nhInput);
+      if (resolved.error) {
+        return res.status(400).json({ success: false, message: resolved.error });
+      }
+      assignedNationalHeadId = resolved.nationalHeadId;
+      assignedNationalHeadUser = resolved.nationalHeadUser;
     }
 
     // 4. Duplicate Username and Email Checks with Specific Error Feedback (active accounts)
@@ -669,6 +842,20 @@ export const createUser = async (req, res) => {
       });
     }
 
+    const persistedZones =
+      normalizedRole === PREK_ROLES.RSO
+        ? assignedZones
+        : cleanZone
+        ? [cleanZone]
+        : [];
+
+    const persistedClusters =
+      normalizedRole === PREK_ROLES.BM
+        ? assignedClusters
+        : cleanCluster
+        ? [cleanCluster]
+        : [];
+
     // 5. Create New User Document
     const newUser = new User({
       name: name.trim(),
@@ -678,12 +865,18 @@ export const createUser = async (req, res) => {
       password: encrypt(password.trim()),
       role: normalizedRole,
       zone: cleanZone || undefined,
+      zones: persistedZones,
+      nationalHead: normalizedRole === PREK_ROLES.RSO ? assignedNationalHeadId : null,
       cluster: cleanCluster || undefined,
+      clusters: persistedClusters,
       centres: assignedCentres,
       isActive: true,
     });
 
     await newUser.save();
+    if (assignedNationalHeadId) {
+      invalidateAuthCacheIds(assignedNationalHeadId);
+    }
 
     await recordAuditLog({
       req,
@@ -694,6 +887,8 @@ export const createUser = async (req, res) => {
         createdUsername: newUser.username,
         createdRole: newUser.role,
         zone: newUser.zone,
+        zones: newUser.zones,
+        nationalHead: newUser.nationalHead || null,
         cluster: newUser.cluster,
       },
     });
@@ -709,7 +904,17 @@ export const createUser = async (req, res) => {
         phone: newUser.phone || "",
         role: newUser.role,
         zone: newUser.zone || "",
+        zones: newUser.zones || [],
+        nationalHead: assignedNationalHeadUser
+          ? {
+              id: assignedNationalHeadUser._id,
+              name: assignedNationalHeadUser.name,
+              username: assignedNationalHeadUser.username,
+              email: assignedNationalHeadUser.email,
+            }
+          : null,
         cluster: newUser.cluster || "",
+        clusters: newUser.clusters || [],
         centres: newUser.centres || [],
         isActive: newUser.isActive,
         password: password.trim(),
@@ -728,6 +933,531 @@ export const createUser = async (req, res) => {
 };
 
 /**
+ * FR-1.4: Bulk Import RSOs (Central Admin Only)
+ * Accepts either:
+ * - Multipart Excel/CSV file (`file` field: .xlsx, .xls, .csv)
+ * - JSON body (`rows`, `rsoList`, `data`, or raw array)
+ *
+ * Expected fields / columns:
+ * - Zone (comma-separated or array)
+ * - Regional Safety Officer (RSO) (name)
+ * - National Head (ID, name, username, or email)
+ * - Email
+ * - Username
+ * - Password
+ * - Mobile No
+ */
+export const bulkImportRSO = async (req, res) => {
+  try {
+    const requesterRole = normalizePrekRole(req.user?.role);
+    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import RSO accounts.",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "rsoList",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No RSO rows found to import.",
+      });
+    }
+
+    // Preload active National Heads for fast lookup by ID, name, username, or email
+    const activeNationalHeads = await User.find({
+      role: PREK_ROLES.NATIONAL_HEAD,
+      isActive: true,
+      isDeleted: { $ne: true },
+    })
+      .select("name username email")
+      .lean();
+
+    const nhById = new Map();
+    const nhByKey = new Map();
+    for (const nh of activeNationalHeads) {
+      nhById.set(nh._id.toString(), nh);
+      if (nh.username) nhByKey.set(nh.username.toLowerCase().trim(), nh);
+      if (nh.email) nhByKey.set(nh.email.toLowerCase().trim(), nh);
+      if (nh.name) nhByKey.set(nh.name.toLowerCase().trim(), nh);
+    }
+
+    // Preload existing usernames and emails to detect conflicts cleanly
+    const existingUsers = await User.find({})
+      .select("username email originalUsername originalEmail isDeleted")
+      .lean();
+
+    const activeUsernames = new Set();
+    const activeEmails = new Set();
+    const deletedUsernames = new Set();
+    const deletedEmails = new Set();
+
+    for (const u of existingUsers) {
+      if (u.isDeleted) {
+        if (u.username) deletedUsernames.add(u.username.toLowerCase());
+        if (u.originalUsername) deletedUsernames.add(u.originalUsername.toLowerCase());
+        if (u.email) deletedEmails.add(u.email.toLowerCase());
+        if (u.originalEmail) deletedEmails.add(u.originalEmail.toLowerCase());
+      } else {
+        if (u.username) activeUsernames.add(u.username.toLowerCase());
+        if (u.email) activeEmails.add(u.email.toLowerCase());
+      }
+    }
+
+    const created = [];
+    const failed = [];
+    const affectedNhIds = new Set();
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawZone = pickRowField(norm, ["zone", "zones"]);
+      const rawName = pickRowField(norm, [
+        "regional safety officer (rso)",
+        "regional safety officer",
+        "rso name",
+        "rso",
+        "name",
+      ]);
+      const rawNationalHead = pickRowField(norm, [
+        "national head",
+        "national head name",
+        "nationalhead",
+        "nationalheadid",
+        "national_head",
+      ]);
+      const rawEmail = pickRowField(norm, ["email", "email id", "email address"]);
+      const rawUsername = pickRowField(norm, ["username", "user name"]);
+      const rawPassword = pickRowField(norm, ["password", "pass"]);
+      const rawMobile = pickRowField(norm, [
+        "mobile no",
+        "mobile no.",
+        "mobile",
+        "phone",
+        "mobileno",
+        "mobile_no",
+        "contact no",
+      ]);
+
+      const parsedZones = normalizeZonesList(
+        Array.isArray(rawZone) ? rawZone : String(rawZone || "").replace(/;/g, ","),
+        undefined
+      );
+      const cleanName = rawName !== undefined ? String(rawName).trim() : "";
+      const cleanNhInput = rawNationalHead !== undefined ? String(rawNationalHead).trim() : "";
+      const cleanEmail = rawEmail !== undefined ? String(rawEmail).trim().toLowerCase() : "";
+      const cleanUsername = rawUsername !== undefined ? String(rawUsername).trim().toLowerCase() : "";
+      const cleanPassword = rawPassword !== undefined ? String(rawPassword).trim() : "";
+      const cleanMobile = rawMobile !== undefined ? String(rawMobile).trim() : "";
+
+      const missingFields = [];
+      if (parsedZones.length === 0) missingFields.push("Zone");
+      if (!cleanName) missingFields.push("Regional Safety Officer (RSO)");
+      if (!cleanNhInput) missingFields.push("National Head");
+      if (!cleanEmail) missingFields.push("Email");
+      if (!cleanUsername) missingFields.push("Username");
+      if (!cleanPassword) missingFields.push("Password");
+      if (!cleanMobile) missingFields.push("Mobile No");
+
+      if (missingFields.length > 0) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername || "",
+          email: cleanEmail || "",
+          reason: `Missing required field(s): ${missingFields.join(", ")}.`,
+        });
+        continue;
+      }
+
+      // Resolve National Head by ID, username, email, or name
+      let matchedNh = null;
+      if (mongoose.Types.ObjectId.isValid(cleanNhInput)) {
+        matchedNh = nhById.get(cleanNhInput) || null;
+      }
+      if (!matchedNh) {
+        matchedNh = nhByKey.get(cleanNhInput.toLowerCase()) || null;
+      }
+
+      if (!matchedNh) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          reason: `Active National Head not found for '${cleanNhInput}'.`,
+        });
+        continue;
+      }
+
+      if (activeUsernames.has(cleanUsername)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          reason: `Username '@${cleanUsername}' is already taken.`,
+        });
+        continue;
+      }
+
+      if (activeEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          reason: `Email '${cleanEmail}' is already registered.`,
+        });
+        continue;
+      }
+
+      if (deletedUsernames.has(cleanUsername) || deletedEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          reason: `Username or email belongs to a soft-deleted account (restore it instead).`,
+        });
+        continue;
+      }
+
+      try {
+        const newUser = new User({
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          phone: cleanMobile,
+          password: encrypt(cleanPassword),
+          role: PREK_ROLES.RSO,
+          zone: parsedZones[0],
+          zones: parsedZones,
+          nationalHead: matchedNh._id,
+          centres: [],
+          isActive: true,
+        });
+
+        await newUser.save();
+
+        activeUsernames.add(cleanUsername);
+        activeEmails.add(cleanEmail);
+        affectedNhIds.add(matchedNh._id.toString());
+
+        created.push({
+          row: rowNum,
+          id: newUser._id,
+          name: newUser.name,
+          username: newUser.username,
+          email: newUser.email,
+          phone: newUser.phone,
+          role: newUser.role,
+          zone: newUser.zone,
+          zones: newUser.zones,
+          nationalHead: {
+            id: matchedNh._id,
+            name: matchedNh.name,
+            username: matchedNh.username,
+            email: matchedNh.email,
+          },
+          isActive: newUser.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          reason: rowErr.message || "Failed to create RSO.",
+        });
+      }
+    }
+
+    if (affectedNhIds.size > 0) {
+      invalidateAuthCacheIds(...Array.from(affectedNhIds));
+    }
+
+    await recordAuditLog({
+      req,
+      action: "USER_BULK_IMPORT_RSO",
+      entityType: "User",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk RSO import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("BULK IMPORT RSO ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * FR-1.4: Bulk Import Business Managers (BM) (Central Admin Only)
+ * Accepts either:
+ * - Multipart Excel/CSV file (`file` field: .xlsx, .xls, .csv)
+ * - JSON body (`rows`, `bmList`, `data`, or raw array)
+ *
+ * Expected fields / columns:
+ * - Zone (required)
+ * - Cluster (required; enforces 1-BM-per-cluster exclusivity)
+ * - Name / Business Manager (BM) (required)
+ * - Email (required)
+ * - Username (required)
+ * - Password (required)
+ * - Mobile No (required)
+ */
+export const bulkImportBM = async (req, res) => {
+  try {
+    const requesterRole = normalizePrekRole(req.user?.role);
+    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import Business Manager (BM) accounts.",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "bmList",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No BM rows found to import.",
+      });
+    }
+
+    const existingUsers = await User.find({})
+      .select("username email originalUsername originalEmail role cluster clusters isActive isDeleted")
+      .lean();
+
+    const activeUsernames = new Set();
+    const activeEmails = new Set();
+    const deletedUsernames = new Set();
+    const deletedEmails = new Set();
+    const activeBmClusters = new Map(); // lowerCluster -> "username"
+
+    for (const u of existingUsers) {
+      if (u.isDeleted) {
+        if (u.username) deletedUsernames.add(u.username.toLowerCase());
+        if (u.originalUsername) deletedUsernames.add(u.originalUsername.toLowerCase());
+        if (u.email) deletedEmails.add(u.email.toLowerCase());
+        if (u.originalEmail) deletedEmails.add(u.originalEmail.toLowerCase());
+      } else {
+        if (u.username) activeUsernames.add(u.username.toLowerCase());
+        if (u.email) activeEmails.add(u.email.toLowerCase());
+        if (u.role === PREK_ROLES.BM && u.isActive) {
+          normalizeClustersList(u.cluster, u.clusters).forEach((c) => {
+            activeBmClusters.set(c.toLowerCase(), `${u.username}`);
+          });
+        }
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawZone = pickRowField(norm, ["zone", "zone name", "zonename"]);
+      const rawCluster = pickRowField(norm, ["cluster", "clusters", "cluster name", "clustername"]);
+      const rawName = pickRowField(norm, [
+        "business manager (bm)",
+        "business manager",
+        "bm name",
+        "bm",
+        "name",
+      ]);
+      const rawEmail = pickRowField(norm, ["email", "email id", "email address"]);
+      const rawUsername = pickRowField(norm, ["username", "user name"]);
+      const rawPassword = pickRowField(norm, ["password", "pass"]);
+      const rawMobile = pickRowField(norm, [
+        "mobile no",
+        "mobile no.",
+        "mobile",
+        "phone",
+        "mobileno",
+        "mobile_no",
+        "contact no",
+      ]);
+
+      const cleanZone = rawZone !== undefined ? String(rawZone).trim() : "";
+      const parsedClusters = normalizeClustersList(rawCluster, undefined);
+      const cleanCluster = parsedClusters[0] || "";
+      const cleanName = rawName !== undefined ? String(rawName).trim() : "";
+      const cleanEmail = rawEmail !== undefined ? String(rawEmail).trim().toLowerCase() : "";
+      const cleanUsername = rawUsername !== undefined ? String(rawUsername).trim().toLowerCase() : "";
+      const cleanPassword = rawPassword !== undefined ? String(rawPassword).trim() : "";
+      const cleanMobile = rawMobile !== undefined ? String(rawMobile).trim() : "";
+
+      const missingFields = [];
+      if (!cleanZone) missingFields.push("Zone");
+      if (parsedClusters.length === 0) missingFields.push("Cluster");
+      if (!cleanName) missingFields.push("Business Manager (BM)");
+      if (!cleanEmail) missingFields.push("Email");
+      if (!cleanUsername) missingFields.push("Username");
+      if (!cleanPassword) missingFields.push("Password");
+      if (!cleanMobile) missingFields.push("Mobile No");
+
+      if (missingFields.length > 0) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername || "",
+          email: cleanEmail || "",
+          cluster: parsedClusters.join(", "),
+          reason: `Missing required field(s): ${missingFields.join(", ")}.`,
+        });
+        continue;
+      }
+
+      const conflictingCluster = parsedClusters.find((c) => activeBmClusters.has(c.toLowerCase()));
+      if (conflictingCluster) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          cluster: parsedClusters.join(", "),
+          reason: `Cluster '${conflictingCluster}' is already managed by BM @${activeBmClusters.get(conflictingCluster.toLowerCase())}.`,
+        });
+        continue;
+      }
+
+      if (activeUsernames.has(cleanUsername)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          cluster: parsedClusters.join(", "),
+          reason: `Username '@${cleanUsername}' is already taken.`,
+        });
+        continue;
+      }
+
+      if (activeEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          cluster: parsedClusters.join(", "),
+          reason: `Email '${cleanEmail}' is already registered.`,
+        });
+        continue;
+      }
+
+      if (deletedUsernames.has(cleanUsername) || deletedEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          cluster: parsedClusters.join(", "),
+          reason: "Username or email belongs to a soft-deleted account (restore it instead).",
+        });
+        continue;
+      }
+
+      try {
+        const newUser = new User({
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          phone: cleanMobile,
+          password: encrypt(cleanPassword),
+          role: PREK_ROLES.BM,
+          zone: cleanZone,
+          zones: [cleanZone],
+          cluster: cleanCluster,
+          clusters: parsedClusters,
+          centres: [],
+          isActive: true,
+        });
+
+        await newUser.save();
+
+        activeUsernames.add(cleanUsername);
+        activeEmails.add(cleanEmail);
+        parsedClusters.forEach((c) => activeBmClusters.set(c.toLowerCase(), cleanUsername));
+
+        created.push({
+          row: rowNum,
+          id: newUser._id,
+          name: newUser.name,
+          username: newUser.username,
+          email: newUser.email,
+          phone: newUser.phone,
+          role: newUser.role,
+          zone: newUser.zone,
+          zones: newUser.zones,
+          cluster: newUser.cluster,
+          clusters: newUser.clusters,
+          centres: newUser.centres,
+          isActive: newUser.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          cluster: parsedClusters.join(", "),
+          reason: rowErr.message || "Failed to create BM.",
+        });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "USER_BULK_IMPORT_BM",
+      entityType: "User",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk BM import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("BULK IMPORT BM ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
  * FR-1.4: List Provisioned Users
  * - Central & National Head: All users across all zones (with decrypted passwords)
  * - RSO: Staff strictly within their own assigned zone (co-RSOs in the same zone, BMs, AOMs; NEVER other zones)
@@ -736,10 +1466,10 @@ export const createUser = async (req, res) => {
 export const getUsers = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    const isCentralOrNational =
-      requesterRole === PREK_ROLES.CENTRAL ||
-      requesterRole === PREK_ROLES.NATIONAL_HEAD ||
-      req.user?.role === "superAdmin";
+    const isCentral =
+      requesterRole === PREK_ROLES.CENTRAL || req.user?.role === "superAdmin";
+    const isNationalHead = requesterRole === PREK_ROLES.NATIONAL_HEAD;
+    const isCentralOrNational = isCentral || isNationalHead;
     const isRSO = requesterRole === PREK_ROLES.RSO;
     const isBM = requesterRole === PREK_ROLES.BM;
 
@@ -750,19 +1480,32 @@ export const getUsers = async (req, res) => {
       });
     }
 
-    const { role, zone, cluster: queryCluster, search, includeDeleted } = req.query;
+    const {
+      role,
+      zone,
+      cluster: queryCluster,
+      search,
+      includeDeleted,
+      nationalHead,
+      nationalHeadId,
+      status,
+      isActive,
+    } = req.query;
     const allowDeleted = isCentralOrNational && (includeDeleted === "true" || includeDeleted === true);
     const andConditions = allowDeleted ? [] : [{ isDeleted: { $ne: true } }];
 
-    const reqZone = req.user?.zone ? String(req.user.zone).trim() : "";
-    const reqCluster = req.user?.cluster ? String(req.user.cluster).trim() : "";
+    const reqZones = normalizeZonesList(req.user?.zone, req.user?.zones);
+    const reqZone = req.user?.zone ? String(req.user.zone).trim() : (reqZones[0] || "");
+    const reqClusters = normalizeClustersList(req.user?.cluster, req.user?.clusters);
+    const reqCluster = req.user?.cluster ? String(req.user.cluster).trim() : (reqClusters[0] || "");
 
     if (isRSO) {
-      if (!reqZone) {
+      if (reqZones.length === 0) {
         return res.status(200).json({ success: true, total: 0, data: [] });
       }
-      // Strictly lock RSO to their own zone (peer RSOs in same zone + BMs + AOMs in same zone)
-      andConditions.push({ zone: { $regex: `^${escapeRegex(reqZone)}$`, $options: "i" } });
+      // Strictly lock RSO to their own assigned zone(s) (peer RSOs + BMs + AOMs in those zones)
+      const zoneRegexes = buildZoneRegexList(reqZones);
+      andConditions.push({ $or: [{ zone: { $in: zoneRegexes } }, { zones: { $in: zoneRegexes } }] });
       andConditions.push({ role: { $in: [PREK_ROLES.RSO, PREK_ROLES.BM, PREK_ROLES.AOM] } });
 
       if (role) {
@@ -770,21 +1513,24 @@ export const getUsers = async (req, res) => {
         andConditions.push({ role: requestedRole });
       }
       if (queryCluster) {
-        andConditions.push({ cluster: { $regex: `^${escapeRegex(String(queryCluster).trim())}$`, $options: "i" } });
+        const cRegex = new RegExp(`^${escapeRegex(String(queryCluster).trim())}$`, "i");
+        andConditions.push({ $or: [{ cluster: cRegex }, { clusters: cRegex }] });
       }
       // If RSO tries to query a different zone, intersect so it returns 0 records (never leaks another zone)
       if (zone && String(zone).trim().toLowerCase() !== "all") {
-        andConditions.push({ zone: { $regex: `^${escapeRegex(String(zone).trim())}$`, $options: "i" } });
+        const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
+        andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
       }
     } else if (isBM) {
-      // Business Manager is strictly scoped to view AOMs under their assigned cluster (never peer clusters)
+      // Business Manager is strictly scoped to view AOMs under their assigned cluster(s) (never peer clusters)
       andConditions.push({ role: PREK_ROLES.AOM });
-      if (!reqCluster) {
+      if (reqClusters.length === 0) {
         return res.status(200).json({ success: true, total: 0, data: [] });
       }
 
+      const clusterRegexes = buildZoneRegexList(reqClusters);
       const clusterCentres = await Centre.find({
-        cluster: { $regex: `^${escapeRegex(reqCluster)}$`, $options: "i" },
+        cluster: { $in: clusterRegexes },
         isDeleted: false,
       })
         .select("name")
@@ -792,7 +1538,8 @@ export const getUsers = async (req, res) => {
       const clusterCentreNames = clusterCentres.map((c) => c.name);
 
       const bmMatchConditions = [
-        { cluster: { $regex: `^${escapeRegex(reqCluster)}$`, $options: "i" } },
+        { cluster: { $in: clusterRegexes } },
+        { clusters: { $in: clusterRegexes } },
       ];
       if (clusterCentreNames.length > 0) {
         bmMatchConditions.push({ centres: { $in: clusterCentreNames } });
@@ -803,16 +1550,74 @@ export const getUsers = async (req, res) => {
         andConditions.push({ zone: { $regex: `^${escapeRegex(reqZone)}$`, $options: "i" } });
       }
       if (zone && String(zone).trim().toLowerCase() !== "all") {
-        andConditions.push({ zone: { $regex: `^${escapeRegex(String(zone).trim())}$`, $options: "i" } });
+        const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
+        andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
       }
-    } else {
-      // Central & National Head
+    } else if (isNationalHead) {
+      const isScopedNH =
+        Boolean(req.user?.scopedToNationalHead) || Array.isArray(req.user?.zones);
+      if (isScopedNH) {
+        if (reqZones.length === 0) {
+          return res.status(200).json({ success: true, total: 0, data: [] });
+        }
+        andConditions.push(
+          await buildNationalHeadHierarchyCondition(req.user?.id, reqZones)
+        );
+      }
       if (role) andConditions.push({ role: normalizePrekRole(role) || role });
       if (queryCluster) {
-        andConditions.push({ cluster: { $regex: `^${escapeRegex(String(queryCluster).trim())}$`, $options: "i" } });
+        const cRegex = new RegExp(`^${escapeRegex(String(queryCluster).trim())}$`, "i");
+        andConditions.push({ $or: [{ cluster: cRegex }, { clusters: cRegex }] });
       }
       if (zone && String(zone).trim().toLowerCase() !== "all") {
-        andConditions.push({ zone: { $regex: `^${escapeRegex(String(zone).trim())}$`, $options: "i" } });
+        const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
+        andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
+      }
+    } else {
+      // Central Admin
+      if (role) andConditions.push({ role: normalizePrekRole(role) || role });
+      if (queryCluster) {
+        const cRegex = new RegExp(`^${escapeRegex(String(queryCluster).trim())}$`, "i");
+        andConditions.push({ $or: [{ cluster: cRegex }, { clusters: cRegex }] });
+      }
+      if (zone && String(zone).trim().toLowerCase() !== "all") {
+        const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
+        andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
+      }
+    }
+
+    const filterNationalHead = nationalHead !== undefined ? nationalHead : nationalHeadId;
+    if (
+      filterNationalHead !== undefined &&
+      String(filterNationalHead).trim() !== "" &&
+      String(filterNationalHead).trim().toLowerCase() !== "all"
+    ) {
+      const cleanNh = String(filterNationalHead).trim();
+      if (["unassigned", "null", "none"].includes(cleanNh.toLowerCase())) {
+        andConditions.push({ nationalHead: null });
+      } else if (!mongoose.Types.ObjectId.isValid(cleanNh)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid nationalHead filter ID: '${cleanNh}'.`,
+        });
+      } else {
+        const targetNhZones = await resolveNationalHeadZones(cleanNh);
+        andConditions.push(
+          await buildNationalHeadHierarchyCondition(cleanNh, targetNhZones)
+        );
+      }
+    }
+
+    if (isActive !== undefined && String(isActive).trim() !== "" && String(isActive).trim().toLowerCase() !== "all") {
+      andConditions.push({ isActive: isActive === "true" || isActive === true });
+    } else if (status !== undefined && String(status).trim() !== "") {
+      const cleanStatus = String(status).trim().toLowerCase();
+      if (cleanStatus === "active" || cleanStatus === "true") {
+        andConditions.push({ isActive: true, isLocked: { $ne: true } });
+      } else if (cleanStatus === "inactive" || cleanStatus === "false") {
+        andConditions.push({ isActive: false });
+      } else if (cleanStatus === "locked") {
+        andConditions.push({ isLocked: true });
       }
     }
 
@@ -836,12 +1641,15 @@ export const getUsers = async (req, res) => {
         : { $and: andConditions };
 
     const users = await User.find(filter)
+      .populate("nationalHead", "name username email")
       .sort({ createdAt: -1 })
       .lean();
 
     // Include plain-text decrypted password for administrative user review (Central/National only)
     const usersFormatted = users.map((u) => {
       const copy = { ...u };
+      copy.zones = normalizeZonesList(u.zone, u.zones);
+      copy.clusters = normalizeClustersList(u.cluster, u.clusters);
       if (isCentralOrNational) {
         copy.password = u.password ? decrypt(u.password) : "";
       } else {
@@ -891,7 +1699,11 @@ export const updateUser = async (req, res) => {
       newPassword,
       role,
       zone,
+      zones,
+      nationalHead,
+      nationalHeadId,
       cluster,
+      clusters,
       centres,
       isActive,
       isLocked,
@@ -940,20 +1752,28 @@ export const updateUser = async (req, res) => {
     }
 
     // 1-BM-per-cluster exclusivity rule: Ensure only one active BM manages each cluster
-    if (targetRole === PREK_ROLES.BM && cluster !== undefined && String(cluster).trim()) {
-      const cleanClusterTarget = String(cluster).trim();
+    const hasClusterUpdate = cluster !== undefined || clusters !== undefined;
+    const updatedClusters = hasClusterUpdate
+      ? normalizeClustersList(cluster, clusters)
+      : normalizeClustersList(user.cluster, user.clusters);
+    if (targetRole === PREK_ROLES.BM && updatedClusters.length > 0) {
+      const clusterRegexes = buildZoneRegexList(updatedClusters);
       const conflictingBM = await User.findOne({
         role: PREK_ROLES.BM,
         _id: { $ne: user._id },
-        cluster: { $regex: `^${cleanClusterTarget}$`, $options: "i" },
+        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
         isActive: true,
         isDeleted: { $ne: true },
-      }).select("name username cluster");
+      }).select("name username cluster clusters");
 
       if (conflictingBM) {
+        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
+        const overlap = updatedClusters.filter((c) =>
+          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
+        );
         return res.status(400).json({
           success: false,
-          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${cleanClusterTarget}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
+          message: `Cluster allocation conflict: A single cluster cannot have multiple Business Managers. Cluster '${overlap.join(", ") || updatedClusters[0]}' is already managed by ${conflictingBM.name} (@${conflictingBM.username}).`,
         });
       }
     }
@@ -1032,9 +1852,58 @@ export const updateUser = async (req, res) => {
       }
     }
 
+    const previousNationalHeadId = user.nationalHead;
     if (role) user.role = targetRole;
-    if (zone !== undefined) user.zone = zone ? String(zone).trim() : "";
-    if (cluster !== undefined) user.cluster = cluster ? String(cluster).trim() : "";
+    if (zone !== undefined || zones !== undefined) {
+      const updatedZones = normalizeZonesList(zone, zones);
+      if (targetRole === PREK_ROLES.RSO && updatedZones.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "At least one zone is required for RSO role (e.g. West, North, South, East, Central).",
+        });
+      }
+      user.zone = updatedZones[0] || "";
+      user.zones =
+        targetRole === PREK_ROLES.RSO
+          ? updatedZones
+          : user.zone
+          ? [user.zone]
+          : [];
+    } else if (role) {
+      user.zones = normalizeZonesList(user.zone, user.zones);
+    }
+    if (targetRole !== PREK_ROLES.RSO) {
+      user.nationalHead = null;
+    } else if (nationalHead !== undefined || nationalHeadId !== undefined) {
+      const nhInput = nationalHead !== undefined ? nationalHead : nationalHeadId;
+      if (nhInput === null || String(nhInput).trim() === "") {
+        return res.status(400).json({
+          success: false,
+          message: "National Head is required for RSO role.",
+        });
+      }
+      const resolved = await resolveNationalHeadRef(nhInput);
+      if (resolved.error) {
+        return res.status(400).json({ success: false, message: resolved.error });
+      }
+      user.nationalHead = resolved.nationalHeadId;
+    } else if (!user.nationalHead) {
+      return res.status(400).json({
+        success: false,
+        message: "National Head is required for RSO role.",
+      });
+    }
+    if (hasClusterUpdate) {
+      user.cluster = updatedClusters[0] || "";
+      user.clusters =
+        targetRole === PREK_ROLES.BM
+          ? updatedClusters
+          : user.cluster
+          ? [user.cluster]
+          : [];
+    } else if (role) {
+      user.clusters = normalizeClustersList(user.cluster, user.clusters);
+    }
     if (centres !== undefined) user.centres = targetCentres;
     const contactNumber = phone !== undefined && phone !== null ? phone : mobileNo;
     if (contactNumber !== undefined && contactNumber !== null) {
@@ -1061,10 +1930,9 @@ export const updateUser = async (req, res) => {
     }
 
     await user.save();
+    await user.populate("nationalHead", "name username email");
 
-    if (authCache && authCache.del) {
-      authCache.del(user._id.toString());
-    }
+    invalidateAuthCacheIds(user._id, previousNationalHeadId, user.nationalHead?._id || user.nationalHead);
 
     await recordAuditLog({
       req,
@@ -1075,6 +1943,8 @@ export const updateUser = async (req, res) => {
         updatedUsername: user.username,
         role: user.role,
         zone: user.zone,
+        zones: normalizeZonesList(user.zone, user.zones),
+        nationalHead: user.nationalHead?._id || user.nationalHead || null,
         isActive: user.isActive,
         passwordUpdated,
       },
@@ -1091,7 +1961,17 @@ export const updateUser = async (req, res) => {
         phone: user.phone || "",
         role: user.role,
         zone: user.zone,
+        zones: normalizeZonesList(user.zone, user.zones),
+        nationalHead: user.nationalHead
+          ? {
+              id: user.nationalHead._id,
+              name: user.nationalHead.name,
+              username: user.nationalHead.username,
+              email: user.nationalHead.email,
+            }
+          : null,
         cluster: user.cluster,
+        clusters: normalizeClustersList(user.cluster, user.clusters),
         centres: user.centres,
         isActive: user.isActive,
         isLocked: user.isLocked,
@@ -1283,6 +2163,7 @@ export const toggleUserActivation = async (req, res) => {
 
     user.isActive = active;
     await user.save();
+    invalidateAuthCacheIds(user._id, user.nationalHead);
 
     await recordAuditLog({
       req,
@@ -1363,6 +2244,7 @@ export const softDeleteUser = async (req, res) => {
     user.email = `deleted_${Date.now()}_${originalEmail}`;
 
     await user.save();
+    invalidateAuthCacheIds(user._id, user.nationalHead);
 
     await recordAuditLog({
       req,
@@ -1418,7 +2300,45 @@ export const getDeletedUsers = async (req, res) => {
     const filter = { isDeleted: true };
 
     if (role) filter.role = normalizePrekRole(role) || role;
-    if (zone) filter.zone = { $regex: `^${zone}$`, $options: "i" };
+    if (zone) {
+      const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
+      filter.$or = [{ zone: zRegex }, { zones: zRegex }];
+    }
+
+    const filterNationalHead = nationalHead !== undefined ? nationalHead : nationalHeadId;
+    if (
+      filterNationalHead !== undefined &&
+      String(filterNationalHead).trim() !== "" &&
+      String(filterNationalHead).trim().toLowerCase() !== "all"
+    ) {
+      const cleanNh = String(filterNationalHead).trim();
+      if (["unassigned", "null", "none"].includes(cleanNh.toLowerCase())) {
+        andConditions.push({ nationalHead: null });
+      } else if (!mongoose.Types.ObjectId.isValid(cleanNh)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid nationalHead filter ID: '${cleanNh}'.`,
+        });
+      } else {
+        const targetNhZones = await resolveNationalHeadZones(cleanNh);
+        andConditions.push(
+          await buildNationalHeadHierarchyCondition(cleanNh, targetNhZones)
+        );
+      }
+    }
+
+    if (isActive !== undefined && String(isActive).trim() !== "" && String(isActive).trim().toLowerCase() !== "all") {
+      andConditions.push({ isActive: isActive === "true" || isActive === true });
+    } else if (status !== undefined && String(status).trim() !== "") {
+      const cleanStatus = String(status).trim().toLowerCase();
+      if (cleanStatus === "active" || cleanStatus === "true") {
+        andConditions.push({ isActive: true, isLocked: { $ne: true } });
+      } else if (cleanStatus === "inactive" || cleanStatus === "false") {
+        andConditions.push({ isActive: false });
+      } else if (cleanStatus === "locked") {
+        andConditions.push({ isLocked: true });
+      }
+    }
 
     if (search && String(search).trim()) {
       const s = String(search).trim();
@@ -1444,7 +2364,9 @@ export const getDeletedUsers = async (req, res) => {
       phone: u.phone || "",
       role: u.role,
       zone: u.zone || "",
+      zones: normalizeZonesList(u.zone, u.zones),
       cluster: u.cluster || "",
+      clusters: normalizeClustersList(u.cluster, u.clusters),
       previousCentres: u.previousCentres || [],
       deletedAt: u.deletedAt,
       deletedBy: u.deletedBy || null,
@@ -1559,29 +2481,36 @@ export const restoreUser = async (req, res) => {
     }
 
     // 3. Conflict Check: If BM, check cluster exclusivity against other active BMs
-    const targetCluster = req.body.cluster !== undefined
-      ? String(req.body.cluster).trim()
-      : user.cluster;
+    const targetClusters =
+      req.body.cluster !== undefined || req.body.clusters !== undefined
+        ? normalizeClustersList(req.body.cluster, req.body.clusters)
+        : normalizeClustersList(user.cluster, user.clusters);
 
-    if (user.role === PREK_ROLES.BM && targetCluster) {
+    if (user.role === PREK_ROLES.BM && targetClusters.length > 0) {
+      const clusterRegexes = buildZoneRegexList(targetClusters);
       const conflictingBM = await User.findOne({
         role: PREK_ROLES.BM,
         _id: { $ne: user._id },
-        cluster: { $regex: `^${targetCluster}$`, $options: "i" },
+        $or: [{ cluster: { $in: clusterRegexes } }, { clusters: { $in: clusterRegexes } }],
         isActive: true,
         isDeleted: { $ne: true },
-      }).select("name username cluster");
+      }).select("name username cluster clusters");
 
       if (conflictingBM) {
+        const bmClusters = normalizeClustersList(conflictingBM.cluster, conflictingBM.clusters);
+        const overlap = targetClusters.filter((c) =>
+          bmClusters.some((bc) => bc.toLowerCase() === c.toLowerCase())
+        );
         return res.status(409).json({
           success: false,
-          message: `Cannot restore BM with original cluster '${targetCluster}': Cluster is already managed by active BM ${conflictingBM.name} (@${conflictingBM.username}). Please reassign or update cluster allocation first.`,
+          message: `Cannot restore BM with original cluster '${overlap.join(", ") || targetClusters[0]}': Cluster is already managed by active BM ${conflictingBM.name} (@${conflictingBM.username}). Please reassign or update cluster allocation first.`,
           conflictType: "CLUSTER_ALLOCATION_CONFLICT",
           conflictingBM: {
             id: conflictingBM._id,
             name: conflictingBM.name,
             username: conflictingBM.username,
             cluster: conflictingBM.cluster,
+            clusters: bmClusters,
           },
         });
       }
@@ -1600,6 +2529,7 @@ export const restoreUser = async (req, res) => {
     user.isLocked = false;
 
     await user.save();
+    invalidateAuthCacheIds(user._id, user.nationalHead);
 
     await recordAuditLog({
       req,
@@ -1626,7 +2556,9 @@ export const restoreUser = async (req, res) => {
         phone: user.phone || "",
         role: user.role,
         zone: user.zone || "",
+        zones: normalizeZonesList(user.zone, user.zones),
         cluster: user.cluster || "",
+        clusters: normalizeClustersList(user.cluster, user.clusters),
         centres: user.centres,
         isActive: user.isActive,
       },

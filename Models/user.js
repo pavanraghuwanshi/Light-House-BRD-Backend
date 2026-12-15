@@ -58,13 +58,31 @@ const userSchema = new mongoose.Schema(
     zone: {
       type: String,
       trim: true,
-      index: true, // "North", "South", "East", "West", "Central"
+      index: true, // Primary/legacy single zone ("North", "South", "East", "West", "Central")
+    },
+    zones: [
+      {
+        type: String,
+        trim: true, // Supports multi-zone assignment for RSOs
+      },
+    ],
+    nationalHead: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null, // Assigned National Head overseeing an RSO
+      index: true,
     },
     cluster: {
       type: String,
-      trim: true, // Business Manager cluster
+      trim: true, // Primary/legacy single Business Manager cluster
       index: true,
     },
+    clusters: [
+      {
+        type: String,
+        trim: true, // Supports multi-cluster assignment for BMs
+      },
+    ],
     centres: [
       {
         type: String,
@@ -137,7 +155,10 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.index({ role: 1, zone: 1 });
+userSchema.index({ role: 1, zones: 1 });
+userSchema.index({ role: 1, nationalHead: 1 });
 userSchema.index({ role: 1, cluster: 1 });
+userSchema.index({ role: 1, clusters: 1 });
 
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 

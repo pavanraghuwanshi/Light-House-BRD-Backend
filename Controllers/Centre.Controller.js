@@ -3,7 +3,13 @@ import Zone from "../Models/zone.js";
 import User from "../Models/user.js";
 import Incident from "../Models/incident.js";
 import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
-import { getUserScope, escapeRegex } from "../Utils/roleResolver.js";
+import {
+  getUserScope,
+  escapeRegex,
+  hasZoneAccess,
+  hasClusterAccess,
+  buildZoneRegexList,
+} from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
 
 /**
@@ -175,16 +181,16 @@ export const getCentres = async (req, res) => {
 
     // Strict Zone / Cluster / Centre Isolation for RSO, BM, AOM
     if (!scope.isNational) {
-      if (scope.isRSO) {
-        if (!scope.zone) {
+      if (scope.isRSO || scope.isScopedNationalHead) {
+        if (scope.zones.length === 0) {
           return res.status(200).json({ success: true, total: 0, page: 1, limit: 50, data: [] });
         }
-        andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
+        andConditions.push({ zone: { $in: buildZoneRegexList(scope.zones) } });
       } else if (scope.isBM) {
-        if (!scope.cluster) {
+        if (scope.clusters.length === 0) {
           return res.status(200).json({ success: true, total: 0, page: 1, limit: 50, data: [] });
         }
-        andConditions.push({ cluster: { $regex: `^${escapeRegex(scope.cluster)}$`, $options: "i" } });
+        andConditions.push({ cluster: { $in: buildZoneRegexList(scope.clusters) } });
         if (scope.zone) {
           andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
         }
@@ -314,20 +320,20 @@ export const getCentreById = async (req, res) => {
 
     // Strict cross-zone / cross-cluster / cross-centre isolation
     if (!scope.isNational) {
-      if (scope.isRSO) {
-        if (!scope.zone || centre.zone.toLowerCase() !== scope.zone.toLowerCase()) {
+      if (scope.isRSO || scope.isScopedNationalHead) {
+        if (!hasZoneAccess(scope, centre.zone)) {
           return res.status(403).json({
             success: false,
-            message: `Access denied: You can only view centres within your assigned zone (${scope.zone || "None"}).`,
+            message: `Access denied: You can only view centres within your assigned zone(s) (${scope.zones.join(", ") || "None"}).`,
           });
         }
       } else if (scope.isBM) {
         const zoneMismatch = scope.zone && centre.zone.toLowerCase() !== scope.zone.toLowerCase();
-        const clusterMismatch = !scope.cluster || !centre.cluster || centre.cluster.toLowerCase() !== scope.cluster.toLowerCase();
+        const clusterMismatch = !hasClusterAccess(scope, centre.cluster);
         if (zoneMismatch || clusterMismatch) {
           return res.status(403).json({
             success: false,
-            message: `Access denied: You can only view centres within your assigned cluster (${scope.cluster || "None"}).`,
+            message: `Access denied: You can only view centres within your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
           });
         }
       } else if (scope.isAOM) {

@@ -3,8 +3,20 @@ import Zone from "../Models/zone.js";
 import Centre from "../Models/centre.js";
 import User from "../Models/user.js";
 import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
-import { getUserScope, escapeRegex } from "../Utils/roleResolver.js";
+import {
+  getUserScope,
+  escapeRegex,
+  hasZoneAccess,
+  hasClusterAccess,
+  normalizeClustersList,
+  buildZoneRegexList,
+} from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import {
+  extractBulkRows,
+  normalizeRowKeys,
+  pickRowField,
+} from "../Utils/bulkImportHelper.js";
 
 /**
  * Pre-K Cluster Master Controller
@@ -135,6 +147,212 @@ export const createCluster = async (req, res) => {
   }
 };
 
+// POST /api/clusters/bulk-import - Bulk Import Clusters via Excel/CSV or JSON (Central Admin Only)
+export const bulkImportClusters = async (req, res) => {
+  try {
+    const requesterRole = normalizePrekRole(req.user?.role);
+    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import administrative clusters.",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "clusters",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No cluster rows found to import.",
+      });
+    }
+
+    const [activeZones, existingClusters] = await Promise.all([
+      Zone.find({ isDeleted: false }).select("name code").lean(),
+      Cluster.find({}).select("name code isDeleted").lean(),
+    ]);
+
+    const hasZoneMaster = activeZones.length > 0;
+    const zoneByKey = new Map();
+    for (const z of activeZones) {
+      if (z.name) zoneByKey.set(z.name.toLowerCase().trim(), z.name);
+      if (z.code) zoneByKey.set(z.code.toLowerCase().trim(), z.name);
+    }
+
+    const activeNames = new Set();
+    const activeCodes = new Set();
+    const deletedNames = new Set();
+    const deletedCodes = new Set();
+
+    for (const c of existingClusters) {
+      if (c.isDeleted) {
+        if (c.name) deletedNames.add(c.name.toLowerCase());
+        if (c.code) deletedCodes.add(c.code.toUpperCase());
+      } else {
+        if (c.name) activeNames.add(c.name.toLowerCase());
+        if (c.code) activeCodes.add(c.code.toUpperCase());
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawName = pickRowField(norm, ["name", "cluster", "cluster name", "clustername"]);
+      const rawCode = pickRowField(norm, ["code", "cluster code", "clustercode"]);
+      const rawZone = pickRowField(norm, ["zone", "zone name", "zonename"]);
+      const rawDesc = pickRowField(norm, ["description", "desc"]);
+      const rawStatus = pickRowField(norm, ["isactive", "is active", "is_active", "status"]);
+
+      const clusterName = rawName !== undefined ? String(rawName).trim() : "";
+      const clusterCode = rawCode !== undefined ? String(rawCode).trim().toUpperCase() : "";
+      const rawZoneStr = rawZone !== undefined ? String(rawZone).trim() : "";
+
+      const missing = [];
+      if (!clusterName) missing.push("Name");
+      if (!clusterCode) missing.push("Code");
+      if (!rawZoneStr) missing.push("Zone");
+
+      if (missing.length > 0) {
+        failed.push({
+          row: rowNum,
+          name: clusterName,
+          code: clusterCode,
+          zone: rawZoneStr,
+          reason: `Missing required field(s): ${missing.join(", ")}.`,
+        });
+        continue;
+      }
+
+      let clusterZone = rawZoneStr;
+      if (hasZoneMaster) {
+        const canonicalZone = zoneByKey.get(rawZoneStr.toLowerCase());
+        if (!canonicalZone) {
+          failed.push({
+            row: rowNum,
+            name: clusterName,
+            code: clusterCode,
+            zone: rawZoneStr,
+            reason: `Zone '${rawZoneStr}' is not a registered administrative zone in Zone Master.`,
+          });
+          continue;
+        }
+        clusterZone = canonicalZone;
+      }
+
+      if (activeNames.has(clusterName.toLowerCase())) {
+        failed.push({
+          row: rowNum,
+          name: clusterName,
+          code: clusterCode,
+          zone: clusterZone,
+          reason: `Cluster with name '${clusterName}' already exists.`,
+        });
+        continue;
+      }
+
+      if (activeCodes.has(clusterCode)) {
+        failed.push({
+          row: rowNum,
+          name: clusterName,
+          code: clusterCode,
+          zone: clusterZone,
+          reason: `Cluster with code '${clusterCode}' already exists.`,
+        });
+        continue;
+      }
+
+      if (deletedNames.has(clusterName.toLowerCase()) || deletedCodes.has(clusterCode)) {
+        failed.push({
+          row: rowNum,
+          name: clusterName,
+          code: clusterCode,
+          zone: clusterZone,
+          reason: `Cluster '${clusterName}' (${clusterCode}) exists in trash. Restore it instead of creating a duplicate.`,
+        });
+        continue;
+      }
+
+      let isActiveVal = true;
+      if (rawStatus !== undefined) {
+        const s = String(rawStatus).trim().toLowerCase();
+        if (s === "false" || s === "inactive" || s === "0") {
+          isActiveVal = false;
+        }
+      }
+
+      try {
+        const cluster = new Cluster({
+          name: clusterName,
+          code: clusterCode,
+          zone: clusterZone,
+          description: rawDesc !== undefined ? String(rawDesc).trim() : "",
+          isActive: isActiveVal,
+        });
+
+        await cluster.save();
+
+        activeNames.add(clusterName.toLowerCase());
+        activeCodes.add(clusterCode);
+
+        created.push({
+          row: rowNum,
+          id: cluster._id,
+          name: cluster.name,
+          code: cluster.code,
+          zone: cluster.zone,
+          description: cluster.description || "",
+          isActive: cluster.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          name: clusterName,
+          code: clusterCode,
+          zone: clusterZone,
+          reason: rowErr.message || "Failed to create cluster.",
+        });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "CLUSTER_BULK_IMPORT",
+      entityType: "Cluster",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk cluster import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("CREATE CLUSTER ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 // GET /api/clusters - List Clusters (Strictly Role/Zone Scoped & Enriched with BM & AOMs)
 export const getClusters = async (req, res) => {
   try {
@@ -144,16 +362,16 @@ export const getClusters = async (req, res) => {
 
     // Strict Zone / Cluster Isolation for RSO, BM, AOM
     if (!scope.isNational) {
-      if (scope.isRSO) {
-        if (!scope.zone) {
+      if (scope.isRSO || scope.isScopedNationalHead) {
+        if (scope.zones.length === 0) {
           return res.status(200).json({ success: true, total: 0, data: [] });
         }
-        andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
+        andConditions.push({ zone: { $in: buildZoneRegexList(scope.zones) } });
       } else if (scope.isBM) {
-        if (!scope.cluster) {
+        if (scope.clusters.length === 0) {
           return res.status(200).json({ success: true, total: 0, data: [] });
         }
-        andConditions.push({ name: { $regex: `^${escapeRegex(scope.cluster)}$`, $options: "i" } });
+        andConditions.push({ name: { $in: buildZoneRegexList(scope.clusters) } });
         if (scope.zone) {
           andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
         }
@@ -197,20 +415,20 @@ export const getClusters = async (req, res) => {
       isActive: true,
       isDeleted: { $ne: true },
     })
-      .select("name username email phone cluster zone")
+      .select("name username email phone cluster clusters zone")
       .lean();
 
     const bmMap = new Map();
     activeBMs.forEach((bm) => {
-      if (bm.cluster) {
-        bmMap.set(bm.cluster.toLowerCase(), {
+      normalizeClustersList(bm.cluster, bm.clusters).forEach((cName) => {
+        bmMap.set(cName.toLowerCase(), {
           id: bm._id,
           name: bm.name,
           username: bm.username,
           email: bm.email,
           phone: bm.phone || "",
         });
-      }
+      });
     });
 
     // Fetch all active centres with clusters
@@ -311,13 +529,19 @@ export const getClusterById = async (req, res) => {
 
     // Strict cross-zone / cross-cluster isolation
     if (!scope.isNational) {
-      if (!scope.zone || cluster.zone.toLowerCase() !== scope.zone.toLowerCase()) {
+      if (!hasZoneAccess(scope, cluster.zone)) {
         return res.status(403).json({
           success: false,
-          message: `Access denied: You can only view clusters within your assigned zone (${scope.zone || "None"}).`,
+          message: `Access denied: You can only view clusters within your assigned zone(s) (${scope.zones.join(", ") || "None"}).`,
         });
       }
-      if ((scope.isBM || scope.isAOM) && (!scope.cluster || cluster.name.toLowerCase() !== scope.cluster.toLowerCase())) {
+      if (scope.isBM && !hasClusterAccess(scope, cluster.name)) {
+        return res.status(403).json({
+          success: false,
+          message: `Access denied: You can only view your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
+        });
+      }
+      if (scope.isAOM && (!scope.cluster || cluster.name.toLowerCase() !== scope.cluster.toLowerCase())) {
         return res.status(403).json({
           success: false,
           message: `Access denied: You can only view your assigned cluster (${scope.cluster || "None"}).`,
@@ -326,9 +550,10 @@ export const getClusterById = async (req, res) => {
     }
 
     // Active BM assigned to this cluster
+    const clusterNameRegex = { $regex: `^${escapeRegex(cluster.name)}$`, $options: "i" };
     const assignedBM = await User.findOne({
       role: PREK_ROLES.BM,
-      cluster: { $regex: `^${escapeRegex(cluster.name)}$`, $options: "i" },
+      $or: [{ cluster: clusterNameRegex }, { clusters: clusterNameRegex }],
       isActive: true,
       isDeleted: { $ne: true },
     })
@@ -419,16 +644,16 @@ export const getClusterAOMs = async (req, res) => {
 
     // Strict cross-zone / cross-cluster isolation
     if (!scope.isNational) {
-      if (!scope.zone || cluster.zone.toLowerCase() !== scope.zone.toLowerCase()) {
+      if (!hasZoneAccess(scope, cluster.zone)) {
         return res.status(403).json({
           success: false,
-          message: `Access denied: You can only view AOMs within your assigned zone (${scope.zone || "None"}).`,
+          message: `Access denied: You can only view AOMs within your assigned zone(s) (${scope.zones.join(", ") || "None"}).`,
         });
       }
-      if (scope.isBM && (!scope.cluster || cluster.name.toLowerCase() !== scope.cluster.toLowerCase())) {
+      if (scope.isBM && !hasClusterAccess(scope, cluster.name)) {
         return res.status(403).json({
           success: false,
-          message: `Access denied: You can only view AOMs under your assigned cluster (${scope.cluster || "None"}).`,
+          message: `Access denied: You can only view AOMs under your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
         });
       }
       if (scope.isAOM) {

@@ -1,5 +1,8 @@
 import jwt from "jsonwebtoken";
 import authCache from "../Utils/authCache.js";
+import User from "../Models/user.js";
+import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
+import { normalizeClustersList, normalizeZonesList } from "../Utils/roleResolver.js";
 
 export const authenticateUser = async (req, res, next) => {
   try {
@@ -31,14 +34,43 @@ export const authenticateUser = async (req, res, next) => {
       return next();
     }
 
+    let userZones = Array.isArray(decoded.zones)
+      ? decoded.zones.map((z) => String(z).trim()).filter(Boolean)
+      : decoded.zone
+      ? [String(decoded.zone).trim()]
+      : [];
+    let scopedToNationalHead = Boolean(decoded.scopedToNationalHead);
+
+    // Dynamically resolve assigned RSOs' zones for National Head on cache miss
+    if (normalizePrekRole(decoded.role) === PREK_ROLES.NATIONAL_HEAD) {
+      const assignedRSOs = await User.find({
+        role: PREK_ROLES.RSO,
+        nationalHead: userId,
+        isActive: true,
+        isDeleted: { $ne: true },
+      })
+        .select("zone zones")
+        .lean();
+      userZones = normalizeZonesList(
+        null,
+        assignedRSOs.flatMap((r) => normalizeZonesList(r.zone, r.zones))
+      );
+      scopedToNationalHead = true;
+    }
+
+    const userClusters = normalizeClustersList(decoded.cluster, decoded.clusters);
+
     const userContext = {
       id: decoded.id,
       name: decoded.name || decoded.username,
       username: decoded.username,
       email: decoded.email,
       role: decoded.role,
-      zone: decoded.zone || null,
-      cluster: decoded.cluster || null,
+      zone: (scopedToNationalHead ? userZones[0] : decoded.zone) || userZones[0] || null,
+      zones: userZones,
+      scopedToNationalHead,
+      cluster: decoded.cluster || userClusters[0] || null,
+      clusters: userClusters,
       centres: decoded.centres || [],
       loginAccess: decoded.loginAccess ?? true,
     };

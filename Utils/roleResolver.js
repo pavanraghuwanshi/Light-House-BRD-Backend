@@ -4,21 +4,102 @@ export const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
+ * Normalizes a zone or zones list into a deduplicated array of trimmed strings.
+ */
+export const normalizeZonesList = (zoneInput, zonesInput) => {
+  const collected = [];
+  const pushVal = (val) => {
+    if (val === undefined || val === null) return;
+    if (Array.isArray(val)) {
+      val.forEach(pushVal);
+      return;
+    }
+    String(val)
+      .split(/[,;]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .forEach((s) => collected.push(s));
+  };
+
+  pushVal(zonesInput);
+  pushVal(zoneInput);
+
+  const seen = new Set();
+  const unique = [];
+  for (const z of collected) {
+    const lower = z.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      unique.push(z);
+    }
+  }
+  return unique;
+};
+
+export const normalizeClustersList = (clusterInput, clustersInput) =>
+  normalizeZonesList(clusterInput, clustersInput);
+
+export const hasClusterAccess = (scope, targetCluster) => {
+  if (!scope) return false;
+  if (scope.isNational || scope.isRSO || scope.isScopedNationalHead) return true;
+  if (!targetCluster) return false;
+  const targetLower = String(targetCluster).trim().toLowerCase();
+  const scopeClusters =
+    Array.isArray(scope.clusters) && scope.clusters.length > 0
+      ? scope.clusters
+      : scope.cluster
+      ? [scope.cluster]
+      : [];
+  return scopeClusters.some((c) => c.toLowerCase() === targetLower);
+};
+
+/**
+ * Checks whether a user's scope grants access to a target zone name (case-insensitive).
+ */
+export const hasZoneAccess = (scope, targetZone) => {
+  if (!scope) return false;
+  if (scope.isNational) return true;
+  if (!targetZone) return false;
+  const targetLower = String(targetZone).trim().toLowerCase();
+  const scopeZones = Array.isArray(scope.zones) && scope.zones.length > 0
+    ? scope.zones
+    : scope.zone
+    ? [scope.zone]
+    : [];
+  return scopeZones.some((z) => z.toLowerCase() === targetLower);
+};
+
+/**
+ * Builds case-insensitive exact-match RegExp array for $in queries on zone fields.
+ */
+export const buildZoneRegexList = (zones) =>
+  (Array.isArray(zones) ? zones : [])
+    .map((z) => String(z).trim())
+    .filter(Boolean)
+    .map((z) => new RegExp(`^${escapeRegex(z)}$`, "i"));
+
+/**
  * Returns normalized role and scope flags for the authenticated user.
- * - Central & National Head: National access (all zones)
- * - RSO: Strict single-zone access (multiple RSOs in the same zone share that zone's data; zero access to other zones)
+ * - Central: National access (all zones)
+ * - National Head: Scoped to zones of their assigned RSOs (or national if unscoped legacy token)
+ * - RSO: Strict assigned zone(s) access (supports single or multiple zones; zero access to unassigned zones)
  * - BM: Strict cluster / zone access
  * - AOM: Strict assigned centre(s) access
  */
 export const getUserScope = (req) => {
   const rawRole = req.user?.role;
   const role = normalizePrekRole(rawRole) || rawRole;
+  const isScopedNationalHead =
+    role === PREK_ROLES.NATIONAL_HEAD &&
+    (Boolean(req.user?.scopedToNationalHead) || Array.isArray(req.user?.zones));
   const isNational =
     role === PREK_ROLES.CENTRAL ||
-    role === PREK_ROLES.NATIONAL_HEAD ||
-    rawRole === "superAdmin";
-  const zone = req.user?.zone ? String(req.user.zone).trim() : "";
-  const cluster = req.user?.cluster ? String(req.user.cluster).trim() : "";
+    rawRole === "superAdmin" ||
+    (role === PREK_ROLES.NATIONAL_HEAD && !isScopedNationalHead);
+  const zones = normalizeZonesList(req.user?.zone, req.user?.zones);
+  const zone = req.user?.zone ? String(req.user.zone).trim() : (zones[0] || "");
+  const clusters = normalizeClustersList(req.user?.cluster, req.user?.clusters);
+  const cluster = req.user?.cluster ? String(req.user.cluster).trim() : (clusters[0] || "");
   const centres = Array.isArray(req.user?.centres)
     ? req.user.centres.map((c) => String(c).trim()).filter(Boolean)
     : [];
@@ -28,11 +109,15 @@ export const getUserScope = (req) => {
     rawRole,
     isNational,
     isCentral: role === PREK_ROLES.CENTRAL || rawRole === "superAdmin",
+    isNationalHead: role === PREK_ROLES.NATIONAL_HEAD,
+    isScopedNationalHead,
     isRSO: role === PREK_ROLES.RSO,
     isBM: role === PREK_ROLES.BM,
     isAOM: role === PREK_ROLES.AOM,
     zone,
+    zones,
     cluster,
+    clusters,
     centres,
   };
 };
@@ -47,34 +132,43 @@ export const getUserScope = (req) => {
  * - Area Operations Manager (AOM): Own centre(s) / local area
  */
 export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
-  const { role, rawRole, zone: userZone, cluster: userCluster, centres: userCentres } = getUserScope(req);
+  const {
+    role,
+    rawRole,
+    isScopedNationalHead,
+    zones: userZones,
+    clusters: userClusters,
+    centres: userCentres,
+  } = getUserScope(req);
 
   let filter = {};
 
   if (role === PREK_ROLES.CENTRAL || rawRole === "superAdmin") {
     // National, full access across all zones
-  } else if (role === PREK_ROLES.NATIONAL_HEAD) {
-    // National visibility across all zones
-  } else if (role === PREK_ROLES.RSO) {
-    // RSO is strictly scoped to their assigned zone (shared with any co-RSOs in the same zone)
-    if (userZone) {
-      const escapedZone = escapeRegex(userZone);
-      filter.$or = [
-        { zone: { $regex: `^${escapedZone}$`, $options: "i" } },
-        { region: { $regex: `^${escapedZone}$`, $options: "i" } },
-      ];
+  } else if (role === PREK_ROLES.NATIONAL_HEAD && !isScopedNationalHead) {
+    // Legacy/unscoped National Head: national visibility across all zones
+  } else if (role === PREK_ROLES.RSO || isScopedNationalHead) {
+    // RSO or National Head scoped to assigned RSOs' zones
+    if (userZones.length > 0) {
+      filter.$or = userZones.flatMap((z) => {
+        const escapedZone = escapeRegex(z);
+        return [
+          { zone: { $regex: `^${escapedZone}$`, $options: "i" } },
+          { region: { $regex: `^${escapedZone}$`, $options: "i" } },
+        ];
+      });
     } else {
-      // Fail-closed: RSO without an assigned zone cannot view any zone's data
+      // Fail-closed: RSO or scoped National Head without assigned zones cannot view any zone's data
       filter.zone = { $in: [] };
     }
   } else if (role === PREK_ROLES.BM) {
-    // Business Manager is STRICTLY scoped to their assigned cluster & centres inside that cluster
+    // Business Manager is STRICTLY scoped to their assigned cluster(s) & centres inside those clusters
     // NEVER widens to the full zone (guarantees horizontal BM vs BM peer isolation)
     const clusterConditions = [];
-    if (userCluster) {
-      clusterConditions.push({ cluster: userCluster });
-      clusterConditions.push({ cluster: { $regex: `^${escapeRegex(userCluster)}$`, $options: "i" } });
-    }
+    userClusters.forEach((c) => {
+      clusterConditions.push({ cluster: c });
+      clusterConditions.push({ cluster: { $regex: `^${escapeRegex(c)}$`, $options: "i" } });
+    });
     const extraClusterCentres = Array.isArray(options.clusterCentres) ? options.clusterCentres : [];
     const combinedCentres = Array.from(new Set([...userCentres, ...extraClusterCentres].filter(Boolean)));
     if (combinedCentres.length > 0) {
@@ -136,7 +230,12 @@ export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
 
     // Never allow query params to overwrite mandatory RBAC scope keys
     if (key === "zone" || key === "region") {
-      if (role === PREK_ROLES.RSO || role === PREK_ROLES.BM || role === PREK_ROLES.AOM) {
+      if (
+        role === PREK_ROLES.RSO ||
+        isScopedNationalHead ||
+        role === PREK_ROLES.BM ||
+        role === PREK_ROLES.AOM
+      ) {
         const escapedVal = escapeRegex(strVal);
         extraAndConditions.push({
           $or: [

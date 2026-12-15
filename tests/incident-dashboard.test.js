@@ -19,7 +19,14 @@ import {
   normalizeCategory,
   normalizeRegion,
 } from "../Models/incident.js";
-import { buildQueryWithRole } from "../Utils/roleResolver.js";
+import {
+  buildQueryWithRole,
+  getUserScope,
+  hasZoneAccess,
+  hasClusterAccess,
+  normalizeZonesList,
+  normalizeClustersList,
+} from "../Utils/roleResolver.js";
 
 describe("1. Status and Severity Normalization (Unit Tests)", () => {
   it("normalizes standard status values correctly", () => {
@@ -172,11 +179,61 @@ describe("4. Role-Based Access Control Filtering (5-Tier BRD Hierarchy)", () => 
     assert.deepEqual(filter, {});
   });
 
+  it("scopes National Head to zones of their assigned RSOs when scoped", () => {
+    const req = {
+      user: { role: "National Head", scopedToNationalHead: true, zones: ["West", "South"] },
+      query: {},
+    };
+    const scope = getUserScope(req);
+    assert.equal(scope.isNational, false);
+    assert.equal(scope.isScopedNationalHead, true);
+    assert.equal(hasZoneAccess(scope, "West"), true);
+    assert.equal(hasZoneAccess(scope, "North"), false);
+
+    const filter = buildQueryWithRole(req);
+    assert.ok(Array.isArray(filter.$or));
+    assert.equal(filter.$or.length, 4);
+    assert.equal(filter.$or[0].zone.$regex, "^West$");
+    assert.equal(filter.$or[2].zone.$regex, "^South$");
+  });
+
+  it("fails closed for scoped National Head with no assigned RSOs", () => {
+    const req = {
+      user: { role: "National Head", scopedToNationalHead: true, zones: [] },
+      query: {},
+    };
+    const filter = buildQueryWithRole(req);
+    assert.deepEqual(filter.zone, { $in: [] });
+  });
+
   it("applies zone scoping filter for Regional Safety Officer (RSO)", () => {
     const req = { user: { role: "RSO", zone: "North" }, query: {} };
     const filter = buildQueryWithRole(req);
     assert.ok(filter.$or);
     assert.equal(filter.$or[0].zone.$regex, "^North$");
+  });
+
+  it("applies multi-zone scoping filter for Regional Safety Officer (RSO)", () => {
+    const req = { user: { role: "RSO", zones: ["North", "West"] }, query: {} };
+    const scope = getUserScope(req);
+    assert.deepEqual(scope.zones, ["North", "West"]);
+    assert.equal(hasZoneAccess(scope, "west"), true);
+    assert.equal(hasZoneAccess(scope, "South"), false);
+
+    const filter = buildQueryWithRole(req);
+    assert.ok(Array.isArray(filter.$or));
+    assert.equal(filter.$or.length, 4);
+    assert.equal(filter.$or[0].zone.$regex, "^North$");
+    assert.equal(filter.$or[2].zone.$regex, "^West$");
+  });
+
+  it("normalizes and deduplicates zone inputs from strings and arrays", () => {
+    assert.deepEqual(normalizeZonesList("West, North", ["north", "South"]), [
+      "north",
+      "South",
+      "West",
+    ]);
+    assert.deepEqual(normalizeZonesList("", undefined), []);
   });
 
   it("applies cluster and centre filters for Business Manager (BM)", () => {
@@ -187,6 +244,22 @@ describe("4. Role-Based Access Control Filtering (5-Tier BRD Hierarchy)", () => 
     const filter = buildQueryWithRole(req);
     assert.ok(filter.$or);
     assert.ok(filter.$or.some((c) => c.cluster === "West-Cluster-1"));
+  });
+
+  it("applies multi-cluster scoping filter for Business Manager (BM)", () => {
+    const req = {
+      user: { role: "BM", zone: "West", clusters: ["Mumbai Cluster", "Pune Cluster"] },
+      query: {},
+    };
+    const scope = getUserScope(req);
+    assert.deepEqual(scope.clusters, ["Mumbai Cluster", "Pune Cluster"]);
+    assert.equal(hasClusterAccess(scope, "pune cluster"), true);
+    assert.equal(hasClusterAccess(scope, "Delhi Cluster"), false);
+
+    const filter = buildQueryWithRole(req);
+    assert.ok(Array.isArray(filter.$or));
+    assert.ok(filter.$or.some((c) => c.cluster === "Mumbai Cluster"));
+    assert.ok(filter.$or.some((c) => c.cluster === "Pune Cluster"));
   });
 
   it("applies centre scoping filter for Area Operations Manager (AOM)", () => {

@@ -6,7 +6,14 @@ import Incident, {
 } from "../Models/incident.js";
 import AuditLog from "../Models/auditLog.js";
 import Centre from "../Models/centre.js";
-import { buildQueryWithRole, getUserScope, escapeRegex } from "../Utils/roleResolver.js";
+import {
+  buildQueryWithRole,
+  getUserScope,
+  escapeRegex,
+  hasZoneAccess,
+  hasClusterAccess,
+  buildZoneRegexList,
+} from "../Utils/roleResolver.js";
 import mongoose from "mongoose";
 import {
   parseDashboardDateRange,
@@ -44,9 +51,9 @@ const resolveRoleFilter = async (req, extraFilters = {}) => {
   const scope = getUserScope(req);
   let clusterCentres = [];
 
-  if (scope.isBM && scope.cluster) {
+  if (scope.isBM && scope.clusters.length > 0) {
     const centres = await Centre.find({
-      cluster: { $regex: `^${escapeRegex(scope.cluster)}$`, $options: "i" },
+      cluster: { $in: buildZoneRegexList(scope.clusters) },
       isDeleted: false,
     })
       .select("name")
@@ -157,31 +164,37 @@ export const addIncident = async (req, res) => {
         .lean();
     }
 
-    // Derive hierarchy: scoped user token takes precedence, fallback to Centre Master / body for national
-    const resolvedZone = scope.zone || matchedCentreDoc?.zone || req.body.zone?.trim() || "North";
-    const resolvedCluster = scope.cluster || matchedCentreDoc?.cluster || req.body.cluster?.trim() || "";
+    // Derive hierarchy: scoped user token takes precedence, fallback to Centre Master / body for national or multi-zone RSO / scoped National Head
+    const resolvedZone =
+      (scope.isRSO || scope.isScopedNationalHead) && scope.zones.length > 1
+        ? matchedCentreDoc?.zone || req.body.zone?.trim() || scope.zone || "North"
+        : scope.zone || matchedCentreDoc?.zone || req.body.zone?.trim() || "North";
+    const resolvedCluster =
+      scope.isBM && scope.clusters.length > 1
+        ? matchedCentreDoc?.cluster || req.body.cluster?.trim() || scope.cluster || ""
+        : scope.cluster || matchedCentreDoc?.cluster || req.body.cluster?.trim() || "";
     const resolvedState = state?.trim() || matchedCentreDoc?.state || "";
 
     // 4. Role Hierarchy Boundary Verification
     if (!scope.isNational) {
-      if (scope.zone && resolvedZone.toLowerCase() !== scope.zone.toLowerCase()) {
+      if (scope.zones.length > 0 && !hasZoneAccess(scope, resolvedZone)) {
         return res.status(403).json({
           success: false,
-          message: `Access denied: You are only authorized to report incidents within your assigned zone (${scope.zone}).`,
+          message: `Access denied: You are only authorized to report incidents within your assigned zone(s) (${scope.zones.join(", ")}).`,
         });
       }
 
       if (scope.isBM) {
-        if (!scope.cluster) {
+        if (scope.clusters.length === 0) {
           return res.status(403).json({
             success: false,
             message: "Access denied: Your Business Manager account has no assigned cluster.",
           });
         }
-        if (resolvedCluster && resolvedCluster.toLowerCase() !== scope.cluster.toLowerCase()) {
+        if (resolvedCluster && !hasClusterAccess(scope, resolvedCluster)) {
           return res.status(403).json({
             success: false,
-            message: `Access denied: You are only authorized to report incidents within your assigned cluster (${scope.cluster}).`,
+            message: `Access denied: You are only authorized to report incidents within your assigned cluster(s) (${scope.clusters.join(", ")}).`,
           });
         }
       }
@@ -1057,13 +1070,11 @@ export const getNationalDashboard = async (req, res) => {
       }
     });
 
-    // Restrict baseline states & zones strictly to user's assigned zone for non-National roles (RSO/BM/AOM)
+    // Restrict baseline states & zones strictly to user's assigned zone(s) for non-National roles (RSO/BM/AOM)
     const scopedBaseline = scope.isNational
       ? PREK_STATE_BASELINE
-      : scope.zone
-      ? PREK_STATE_BASELINE.filter(
-          (baseState) => baseState.zone.toLowerCase() === scope.zone.toLowerCase()
-        )
+      : scope.zones.length > 0
+      ? PREK_STATE_BASELINE.filter((baseState) => hasZoneAccess(scope, baseState.zone))
       : [];
 
     // Compute State Tile Map (FR-3.2)

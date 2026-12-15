@@ -1,6 +1,9 @@
 import express from 'express';
+import multer from 'multer';
 import {
   createUser,
+  bulkImportRSO,
+  bulkImportBM,
   getUsers,
   getDeletedUsers,
   updateUser,
@@ -15,6 +18,10 @@ import {
 import authenticateUser from '../Middleware/authMiddleware.js';
 
 const router = express.Router();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
 
 // Refresh token & logout endpoints available on /api
 router.post("/refresh-token", refreshTokenHandler);
@@ -25,6 +32,12 @@ router.get("/users/deleted", authenticateUser, getDeletedUsers);
 
 // FR-1.4: User Provisioning (Central Admin Only)
 router.post("/users", authenticateUser, createUser);
+
+// FR-1.4: Bulk Import RSOs via Excel/CSV or JSON (Central Admin Only)
+router.post("/users/bulk-import-rso", authenticateUser, upload.single("file"), bulkImportRSO);
+
+// FR-1.4: Bulk Import BMs via Excel/CSV or JSON (Central Admin Only)
+router.post("/users/bulk-import-bm", authenticateUser, upload.single("file"), bulkImportBM);
 
 // FR-1.4: List Users (Central & National Head)
 router.get("/users", authenticateUser, getUsers);

@@ -2,8 +2,19 @@ import Zone from "../Models/zone.js";
 import Centre from "../Models/centre.js";
 import User from "../Models/user.js";
 import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
-import { getUserScope, escapeRegex } from "../Utils/roleResolver.js";
+import {
+  getUserScope,
+  escapeRegex,
+  hasZoneAccess,
+  buildZoneRegexList,
+} from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import {
+  extractBulkRows,
+  normalizeRowKeys,
+  parseDelimitedList,
+  pickRowField,
+} from "../Utils/bulkImportHelper.js";
 
 /**
  * Pre-K Zone Master Controller
@@ -124,6 +135,184 @@ export const createZone = async (req, res) => {
   }
 };
 
+// POST /api/zones/bulk-import - Bulk Import Zones via Excel/CSV or JSON (Central Admin Only)
+export const bulkImportZones = async (req, res) => {
+  try {
+    const requesterRole = normalizePrekRole(req.user?.role);
+    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import administrative zones.",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "zones",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No zone rows found to import.",
+      });
+    }
+
+    const existingZones = await Zone.find({})
+      .select("name code isDeleted")
+      .lean();
+
+    const activeNames = new Set();
+    const activeCodes = new Set();
+    const deletedNames = new Set();
+    const deletedCodes = new Set();
+
+    for (const z of existingZones) {
+      if (z.isDeleted) {
+        if (z.name) deletedNames.add(z.name.toLowerCase());
+        if (z.code) deletedCodes.add(z.code.toUpperCase());
+      } else {
+        if (z.name) activeNames.add(z.name.toLowerCase());
+        if (z.code) activeCodes.add(z.code.toUpperCase());
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawName = pickRowField(norm, ["name", "zone", "zone name", "zonename"]);
+      const rawCode = pickRowField(norm, ["code", "zone code", "zonecode"]);
+      const rawDesc = pickRowField(norm, ["description", "desc"]);
+      const rawStates = pickRowField(norm, ["states", "state"]);
+      const rawCities = pickRowField(norm, ["cities", "city"]);
+      const rawStatus = pickRowField(norm, ["isactive", "is active", "is_active", "status"]);
+
+      const zoneName = rawName !== undefined ? String(rawName).trim() : "";
+      const zoneCode = rawCode !== undefined ? String(rawCode).trim().toUpperCase() : "";
+
+      const missing = [];
+      if (!zoneName) missing.push("Name");
+      if (!zoneCode) missing.push("Code");
+
+      if (missing.length > 0) {
+        failed.push({
+          row: rowNum,
+          name: zoneName,
+          code: zoneCode,
+          reason: `Missing required field(s): ${missing.join(", ")}.`,
+        });
+        continue;
+      }
+
+      if (activeNames.has(zoneName.toLowerCase())) {
+        failed.push({
+          row: rowNum,
+          name: zoneName,
+          code: zoneCode,
+          reason: `Zone with name '${zoneName}' already exists.`,
+        });
+        continue;
+      }
+
+      if (activeCodes.has(zoneCode)) {
+        failed.push({
+          row: rowNum,
+          name: zoneName,
+          code: zoneCode,
+          reason: `Zone with code '${zoneCode}' already exists.`,
+        });
+        continue;
+      }
+
+      if (deletedNames.has(zoneName.toLowerCase()) || deletedCodes.has(zoneCode)) {
+        failed.push({
+          row: rowNum,
+          name: zoneName,
+          code: zoneCode,
+          reason: `Zone '${zoneName}' (${zoneCode}) exists in trash. Restore it instead of creating a duplicate.`,
+        });
+        continue;
+      }
+
+      let isActiveVal = true;
+      if (rawStatus !== undefined) {
+        const s = String(rawStatus).trim().toLowerCase();
+        if (s === "false" || s === "inactive" || s === "0") {
+          isActiveVal = false;
+        }
+      }
+
+      try {
+        const zone = new Zone({
+          name: zoneName,
+          code: zoneCode,
+          description: rawDesc !== undefined ? String(rawDesc).trim() : "",
+          states: parseDelimitedList(rawStates),
+          cities: parseDelimitedList(rawCities),
+          isActive: isActiveVal,
+        });
+
+        await zone.save();
+
+        activeNames.add(zoneName.toLowerCase());
+        activeCodes.add(zoneCode);
+
+        created.push({
+          row: rowNum,
+          id: zone._id,
+          name: zone.name,
+          code: zone.code,
+          description: zone.description || "",
+          states: zone.states,
+          cities: zone.cities,
+          isActive: zone.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          name: zoneName,
+          code: zoneCode,
+          reason: rowErr.message || "Failed to create zone.",
+        });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "ZONE_BULK_IMPORT",
+      entityType: "Zone",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk zone import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("CREATE ZONE ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 // GET /api/zones - List Zones (Scoped by Role: National sees all; RSO/BM/AOM see ONLY their assigned zone)
 export const getZones = async (req, res) => {
   try {
@@ -133,11 +322,11 @@ export const getZones = async (req, res) => {
 
     // Strict Zone Isolation for RSO, BM, AOM
     if (!scope.isNational) {
-      if (!scope.zone) {
+      if (scope.zones.length === 0) {
         return res.status(200).json({ success: true, total: 0, data: [] });
       }
       andConditions.push({
-        name: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" },
+        name: { $in: buildZoneRegexList(scope.zones) },
       });
     }
 
@@ -168,19 +357,24 @@ export const getZones = async (req, res) => {
         if (scope.isAOM) {
           centreFilter.name = { $in: scope.centres };
         } else if (scope.isBM) {
-          centreFilter.cluster = scope.cluster
-            ? { $regex: `^${escapeRegex(scope.cluster)}$`, $options: "i" }
+          centreFilter.cluster = scope.clusters.length > 0
+            ? { $in: buildZoneRegexList(scope.clusters) }
             : { $in: [] };
+        }
+
+        const rsoFilter = {
+          role: PREK_ROLES.RSO,
+          $or: [{ zone: zoneRegex }, { zones: zoneRegex }],
+          isActive: true,
+          isDeleted: { $ne: true },
+        };
+        if (scope.isScopedNationalHead && req.user?.id) {
+          rsoFilter.nationalHead = req.user.id;
         }
 
         const [centreCount, activeRSOList] = await Promise.all([
           Centre.countDocuments(centreFilter),
-          User.find({
-            role: PREK_ROLES.RSO,
-            zone: zoneRegex,
-            isActive: true,
-            isDeleted: { $ne: true },
-          })
+          User.find(rsoFilter)
             .select("name username email phone")
             .lean(),
         ]);
@@ -229,10 +423,10 @@ export const getZoneById = async (req, res) => {
 
     // Strict cross-zone isolation for non-National roles (RSO, BM, AOM)
     if (!scope.isNational) {
-      if (!scope.zone || zone.name.toLowerCase() !== scope.zone.toLowerCase()) {
+      if (!hasZoneAccess(scope, zone.name)) {
         return res.status(403).json({
           success: false,
-          message: `Access denied: You are only authorized to access data for your assigned zone (${scope.zone || "None"}).`,
+          message: `Access denied: You are only authorized to access data for your assigned zone(s) (${scope.zones.join(", ") || "None"}).`,
         });
       }
     }
@@ -242,9 +436,19 @@ export const getZoneById = async (req, res) => {
     if (scope.isAOM) {
       centreFilter.name = { $in: scope.centres };
     } else if (scope.isBM) {
-      centreFilter.cluster = scope.cluster
-        ? { $regex: `^${escapeRegex(scope.cluster)}$`, $options: "i" }
+      centreFilter.cluster = scope.clusters.length > 0
+        ? { $in: buildZoneRegexList(scope.clusters) }
         : { $in: [] };
+    }
+
+    const rsoDetailFilter = {
+      role: PREK_ROLES.RSO,
+      $or: [{ zone: zoneRegex }, { zones: zoneRegex }],
+      isActive: true,
+      isDeleted: { $ne: true },
+    };
+    if (scope.isScopedNationalHead && req.user?.id) {
+      rsoDetailFilter.nationalHead = req.user.id;
     }
 
     const [centres, activeRSOList] = await Promise.all([
@@ -252,12 +456,7 @@ export const getZoneById = async (req, res) => {
         .select("name code state city cluster isActive")
         .sort({ name: 1 })
         .lean(),
-      User.find({
-        role: PREK_ROLES.RSO,
-        zone: zoneRegex,
-        isActive: true,
-        isDeleted: { $ne: true },
-      })
+      User.find(rsoDetailFilter)
         .select("name username email phone")
         .lean(),
     ]);
