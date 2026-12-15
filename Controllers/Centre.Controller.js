@@ -11,6 +11,7 @@ import {
   buildZoneRegexList,
 } from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import { PERMISSIONS, canPerform } from "../Utils/permissions.js";
 
 /**
  * Pre-K Centre / School Master Controller
@@ -22,10 +23,10 @@ import recordAuditLog from "../Utils/auditLogger.js";
 export const createCentre = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CENTRES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can create centres/schools.",
+        message: "Only Central (All-Activity Admin) or users granted permission can create centres/schools.",
       });
     }
 
@@ -194,7 +195,7 @@ export const getCentres = async (req, res) => {
         if (scope.zone) {
           andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
         }
-      } else if (scope.isAOM) {
+      } else if (scope.isCentreScoped) {
         if (scope.centres.length === 0) {
           return res.status(200).json({ success: true, total: 0, page: 1, limit: 50, data: [] });
         }
@@ -336,7 +337,7 @@ export const getCentreById = async (req, res) => {
             message: `Access denied: You can only view centres within your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
           });
         }
-      } else if (scope.isAOM) {
+      } else if (scope.isCentreScoped) {
         const hasCentre = scope.centres.some((c) => c.toLowerCase() === centre.name.toLowerCase());
         if (!hasCentre) {
           return res.status(403).json({
@@ -387,10 +388,10 @@ export const getCentreById = async (req, res) => {
 export const updateCentre = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CENTRES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can update centres/schools.",
+        message: "Only Central (All-Activity Admin) or users granted permission can update centres/schools.",
       });
     }
 
@@ -502,7 +503,7 @@ export const updateCentre = async (req, res) => {
 export const deleteCentre = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CENTRES_MANAGE)) {
       return res.status(403).json({
         success: false,
         message: "Only Central (All-Activity Admin) can remove centres/schools.",
@@ -557,7 +558,8 @@ export const getDeletedCentres = async (req, res) => {
     if (
       requesterRole !== PREK_ROLES.CENTRAL &&
       requesterRole !== PREK_ROLES.NATIONAL_HEAD &&
-      req.user?.role !== "superAdmin"
+      req.user?.role !== "superAdmin" &&
+      !canPerform(req.user, PERMISSIONS.CENTRES_MANAGE)
     ) {
       return res.status(403).json({
         success: false,
@@ -594,10 +596,10 @@ export const getDeletedCentres = async (req, res) => {
 export const restoreCentre = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CENTRES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can restore deleted centres.",
+        message: "Only Central (All-Activity Admin) or users granted permission can restore deleted centres.",
       });
     }
 

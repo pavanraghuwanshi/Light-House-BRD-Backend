@@ -1,4 +1,5 @@
 import { PREK_ROLES, normalizePrekRole } from "./prekConstants.js";
+import { PERMISSIONS, hasGrantedPermission } from "./permissions.js";
 
 export const escapeRegex = (str) =>
   String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -85,6 +86,8 @@ export const buildZoneRegexList = (zones) =>
  * - RSO: Strict assigned zone(s) access (supports single or multiple zones; zero access to unassigned zones)
  * - BM: Strict cluster / zone access
  * - AOM: Strict assigned centre(s) access
+ * - Feedback Team: Strict assigned centre(s) access (same data scope as AOM)
+ * - Any role granted the `data.view_all` permission: National access
  */
 export const getUserScope = (req) => {
   const rawRole = req.user?.role;
@@ -92,10 +95,12 @@ export const getUserScope = (req) => {
   const isScopedNationalHead =
     role === PREK_ROLES.NATIONAL_HEAD &&
     (Boolean(req.user?.scopedToNationalHead) || Array.isArray(req.user?.zones));
+  const hasViewAllGrant = hasGrantedPermission(req.user, PERMISSIONS.DATA_VIEW_ALL);
   const isNational =
     role === PREK_ROLES.CENTRAL ||
     rawRole === "superAdmin" ||
-    (role === PREK_ROLES.NATIONAL_HEAD && !isScopedNationalHead);
+    (role === PREK_ROLES.NATIONAL_HEAD && !isScopedNationalHead) ||
+    hasViewAllGrant;
   const zones = normalizeZonesList(req.user?.zone, req.user?.zones);
   const zone = req.user?.zone ? String(req.user.zone).trim() : (zones[0] || "");
   const clusters = normalizeClustersList(req.user?.cluster, req.user?.clusters);
@@ -114,6 +119,10 @@ export const getUserScope = (req) => {
     isRSO: role === PREK_ROLES.RSO,
     isBM: role === PREK_ROLES.BM,
     isAOM: role === PREK_ROLES.AOM,
+    isFeedbackTeam: role === PREK_ROLES.FEEDBACK_TEAM,
+    // Roles whose data access is limited to their assigned centre(s)
+    isCentreScoped: role === PREK_ROLES.AOM || role === PREK_ROLES.FEEDBACK_TEAM,
+    hasViewAllGrant,
     zone,
     zones,
     cluster,
@@ -130,12 +139,16 @@ export const getUserScope = (req) => {
  * - Regional Safety Officer (RSO): Full zone only (multiple RSOs in the same zone share access; NEVER sees other zones)
  * - Business Manager (BM): Cluster of areas within a zone
  * - Area Operations Manager (AOM): Own centre(s) / local area
+ * - Feedback Team: Own centre(s) only
+ * - Any user granted `data.view_all`: National, full access
  */
 export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
   const {
     role,
     rawRole,
     isScopedNationalHead,
+    isCentreScoped,
+    hasViewAllGrant,
     zones: userZones,
     clusters: userClusters,
     centres: userCentres,
@@ -145,6 +158,8 @@ export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
 
   if (role === PREK_ROLES.CENTRAL || rawRole === "superAdmin") {
     // National, full access across all zones
+  } else if (hasViewAllGrant) {
+    // Central granted this user national data visibility (data.view_all)
   } else if (role === PREK_ROLES.NATIONAL_HEAD && !isScopedNationalHead) {
     // Legacy/unscoped National Head: national visibility across all zones
   } else if (role === PREK_ROLES.RSO || isScopedNationalHead) {
@@ -180,8 +195,8 @@ export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
       // Fail-closed: BM without an assigned cluster or centres cannot view any data
       filter.cluster = { $in: [] };
     }
-  } else if (role === PREK_ROLES.AOM) {
-    // AOM is STRICTLY scoped to their assigned centre(s) only
+  } else if (isCentreScoped) {
+    // AOM / Feedback Team are STRICTLY scoped to their assigned centre(s) only
     if (userCentres.length > 0) {
       filter.centreName = { $in: userCentres };
     } else if (req.user?.area) {
@@ -234,7 +249,7 @@ export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
         role === PREK_ROLES.RSO ||
         isScopedNationalHead ||
         role === PREK_ROLES.BM ||
-        role === PREK_ROLES.AOM
+        isCentreScoped
       ) {
         const escapedVal = escapeRegex(strVal);
         extraAndConditions.push({
@@ -247,14 +262,14 @@ export const buildQueryWithRole = (req, extraFilters = {}, options = {}) => {
       }
     }
 
-    if (key === "cluster" && (role === PREK_ROLES.BM || role === PREK_ROLES.AOM)) {
+    if (key === "cluster" && (role === PREK_ROLES.BM || isCentreScoped)) {
       extraAndConditions.push({
         cluster: { $regex: `^${escapeRegex(strVal)}$`, $options: "i" },
       });
       return;
     }
 
-    if (key === "centreName" && (role === PREK_ROLES.AOM || role === PREK_ROLES.BM)) {
+    if (key === "centreName" && (isCentreScoped || role === PREK_ROLES.BM)) {
       extraAndConditions.push({
         centreName: { $regex: `^${escapeRegex(strVal)}$`, $options: "i" },
       });

@@ -60,6 +60,14 @@ export const authenticateUser = async (req, res, next) => {
 
     const userClusters = normalizeClustersList(decoded.cluster, decoded.clusters);
 
+    // Load permission grants from the database (not the token) so grants/revokes by
+    // Central take effect as soon as the auth cache entry is invalidated.
+    let userPermissions = [];
+    if (role !== "superAdmin" && normalizePrekRole(role) !== PREK_ROLES.CENTRAL) {
+      const permDoc = await User.findById(userId).select("permissions").lean();
+      userPermissions = Array.isArray(permDoc?.permissions) ? permDoc.permissions : [];
+    }
+
     const userContext = {
       id: decoded.id,
       name: decoded.name || decoded.username,
@@ -72,6 +80,7 @@ export const authenticateUser = async (req, res, next) => {
       cluster: decoded.cluster || userClusters[0] || null,
       clusters: userClusters,
       centres: decoded.centres || [],
+      permissions: userPermissions,
       loginAccess: decoded.loginAccess ?? true,
     };
 

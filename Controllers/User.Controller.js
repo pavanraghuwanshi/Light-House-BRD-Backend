@@ -14,6 +14,16 @@ import {
 } from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
 import {
+  PERMISSIONS,
+  PERMISSION_CATALOG,
+  ALL_PERMISSION_KEYS,
+  canPerform,
+  isCentralUser,
+  hasGrantedPermission,
+  sanitizePermissions,
+  getCentralTargetBlock,
+} from "../Utils/permissions.js";
+import {
   extractBulkRows,
   normalizeRowKeys,
   parseDelimitedList,
@@ -120,7 +130,7 @@ const buildNationalHeadHierarchyCondition = async (nhId, nhZones) => {
     $or: [
       { role: PREK_ROLES.RSO, nationalHead: nhId },
       {
-        role: { $in: [PREK_ROLES.BM, PREK_ROLES.AOM] },
+        role: { $in: [PREK_ROLES.BM, PREK_ROLES.AOM, PREK_ROLES.FEEDBACK_TEAM] },
         $or: bmAomScopeOr,
       },
     ],
@@ -270,6 +280,7 @@ export const loginUser = async (req, res) => {
       cluster: primaryCluster,
       clusters: userClusters,
       centres: user.centres,
+      permissions: user.permissions || [],
       loginAccess: true,
     };
 
@@ -327,6 +338,7 @@ export const loginUser = async (req, res) => {
       cluster: primaryCluster,
       clusters: userClusters,
       centres: user.centres,
+      permissions: user.permissions || [],
     });
   } catch (error) {
     console.error("Login error:", error);
@@ -372,7 +384,15 @@ export const resetPassword = async (req, res) => {
       }
     }
 
-    const isCentralAdmin = normalizePrekRole(requesterRole) === PREK_ROLES.CENTRAL || requesterRole === "superAdmin";
+    const isCentralRequester = normalizePrekRole(requesterRole) === PREK_ROLES.CENTRAL || requesterRole === "superAdmin";
+    let isCentralAdmin = isCentralRequester;
+    // Non-Central users granted users.reset_password can also reset others' passwords
+    if (!isCentralRequester && requesterId && (targetUserId || targetUsername)) {
+      const requesterDoc = await User.findOne({ _id: requesterId, isActive: true, isDeleted: { $ne: true } })
+        .select("permissions")
+        .lean();
+      isCentralAdmin = hasGrantedPermission(requesterDoc, PERMISSIONS.USERS_RESET_PASSWORD);
+    }
 
     // Find the target user
     let user;
@@ -411,6 +431,13 @@ export const resetPassword = async (req, res) => {
     }
 
     const isSelf = requesterId && requesterId.toString() === user._id.toString();
+
+    if (!isSelf && isCentralAdmin && !isCentralRequester && isCentralUser(user)) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: Only Central administrators can manage Central accounts.",
+      });
+    }
 
     // When resetting own password (or non-Central admin), oldPassword verification is mandatory
     if (!isCentralAdmin || isSelf) {
@@ -550,6 +577,7 @@ export const refreshTokenHandler = async (req, res) => {
       cluster: primaryCluster,
       clusters: userClusters,
       centres: user.centres,
+      permissions: user.permissions || [],
       loginAccess: true,
     };
 
@@ -627,11 +655,10 @@ export const logoutUser = async (req, res) => {
  */
 export const createUser = async (req, res) => {
   try {
-    const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_CREATE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can create user accounts (FR-1.4).",
+        message: "Only Central (All-Activity Admin) or users granted 'users.create' can create user accounts (FR-1.4).",
       });
     }
 
@@ -650,6 +677,7 @@ export const createUser = async (req, res) => {
       cluster,
       clusters,
       centres,
+      permissions,
     } = req.body;
 
     // 1. Explicit Missing Field Validation
@@ -677,8 +705,32 @@ export const createUser = async (req, res) => {
     if (!normalizedRole) {
       return res.status(400).json({
         success: false,
-        message: `Invalid role: '${role}'. Allowed Pre-K roles are: AOM, BM, RSO, National Head, Central.`,
+        message: `Invalid role: '${role}'. Allowed Pre-K roles are: AOM, BM, RSO, National Head, Central, Feedback Team.`,
       });
+    }
+
+    // Delegated creators can never create Central accounts
+    if (normalizedRole === PREK_ROLES.CENTRAL && !isCentralUser(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: Only Central administrators can create Central accounts.",
+      });
+    }
+
+    // Optional initial permission grants (Central only)
+    let initialPermissions = [];
+    if (permissions !== undefined) {
+      if (!isCentralUser(req.user)) {
+        return res.status(403).json({
+          success: false,
+          message: "Only Central administrators can grant permissions.",
+        });
+      }
+      const sanitized = sanitizePermissions(permissions);
+      if (sanitized.error) {
+        return res.status(400).json({ success: false, message: sanitized.error, invalid: sanitized.invalid });
+      }
+      initialPermissions = normalizedRole === PREK_ROLES.CENTRAL ? [] : sanitized.permissions;
     }
 
     // 3. BRD v1.1 Hierarchy Scoping Validations
@@ -724,6 +776,20 @@ export const createUser = async (req, res) => {
           success: false,
           message: `Centre allocation conflict: A single centre cannot have multiple AOMs. Conflicting assignments: ${conflicts.join("; ")}`,
           conflicts,
+        });
+      }
+    } else if (normalizedRole === PREK_ROLES.FEEDBACK_TEAM) {
+      // Feedback Team: scoped to assigned centre(s); any number of members per centre (no exclusivity)
+      if (!cleanZone) {
+        return res.status(400).json({
+          success: false,
+          message: "Zone is required for Feedback Team role (e.g. West, North, South, East, Central).",
+        });
+      }
+      if (assignedCentres.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Centres are required for Feedback Team role (must assign at least 1 pre-K centre).",
         });
       }
     } else if (normalizedRole === PREK_ROLES.BM) {
@@ -870,6 +936,9 @@ export const createUser = async (req, res) => {
       cluster: cleanCluster || undefined,
       clusters: persistedClusters,
       centres: assignedCentres,
+      permissions: initialPermissions,
+      permissionsUpdatedAt: initialPermissions.length > 0 ? new Date() : null,
+      permissionsUpdatedBy: initialPermissions.length > 0 ? req.user?.id || null : null,
       isActive: true,
     });
 
@@ -890,6 +959,7 @@ export const createUser = async (req, res) => {
         zones: newUser.zones,
         nationalHead: newUser.nationalHead || null,
         cluster: newUser.cluster,
+        permissions: newUser.permissions || [],
       },
     });
 
@@ -916,6 +986,7 @@ export const createUser = async (req, res) => {
         cluster: newUser.cluster || "",
         clusters: newUser.clusters || [],
         centres: newUser.centres || [],
+        permissions: newUser.permissions || [],
         isActive: newUser.isActive,
         password: password.trim(),
       },
@@ -950,10 +1021,10 @@ export const createUser = async (req, res) => {
 export const bulkImportRSO = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_BULK_IMPORT)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can bulk import RSO accounts.",
+        message: "Only Central (All-Activity Admin) can bulk import RSO accounts (or users granted 'users.bulk_import').",
       });
     }
 
@@ -1228,10 +1299,10 @@ export const bulkImportRSO = async (req, res) => {
 export const bulkImportBM = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_BULK_IMPORT)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can bulk import Business Manager (BM) accounts.",
+        message: "Only Central (All-Activity Admin) can bulk import Business Manager (BM) accounts (or users granted 'users.bulk_import').",
       });
     }
 
@@ -1470,13 +1541,15 @@ export const getUsers = async (req, res) => {
       requesterRole === PREK_ROLES.CENTRAL || req.user?.role === "superAdmin";
     const isNationalHead = requesterRole === PREK_ROLES.NATIONAL_HEAD;
     const isCentralOrNational = isCentral || isNationalHead;
-    const isRSO = requesterRole === PREK_ROLES.RSO;
-    const isBM = requesterRole === PREK_ROLES.BM;
+    // users.view grant: list all users like Central (passwords stay hidden for non Central/National)
+    const hasUsersViewGrant = !isCentral && hasGrantedPermission(req.user, PERMISSIONS.USERS_VIEW);
+    const isRSO = requesterRole === PREK_ROLES.RSO && !hasUsersViewGrant;
+    const isBM = requesterRole === PREK_ROLES.BM && !hasUsersViewGrant;
 
-    if (!isCentralOrNational && !isRSO && !isBM) {
+    if (!isCentralOrNational && !isRSO && !isBM && !hasUsersViewGrant) {
       return res.status(403).json({
         success: false,
-        message: "Access denied. Only Central, National Head, RSO, and Business Managers can list staff.",
+        message: "Access denied. Only Central, National Head, RSO, Business Managers, or users granted 'users.view' can list staff.",
       });
     }
 
@@ -1491,7 +1564,7 @@ export const getUsers = async (req, res) => {
       status,
       isActive,
     } = req.query;
-    const allowDeleted = isCentralOrNational && (includeDeleted === "true" || includeDeleted === true);
+    const allowDeleted = (isCentralOrNational || hasUsersViewGrant) && (includeDeleted === "true" || includeDeleted === true);
     const andConditions = allowDeleted ? [] : [{ isDeleted: { $ne: true } }];
 
     const reqZones = normalizeZonesList(req.user?.zone, req.user?.zones);
@@ -1506,7 +1579,9 @@ export const getUsers = async (req, res) => {
       // Strictly lock RSO to their own assigned zone(s) (peer RSOs + BMs + AOMs in those zones)
       const zoneRegexes = buildZoneRegexList(reqZones);
       andConditions.push({ $or: [{ zone: { $in: zoneRegexes } }, { zones: { $in: zoneRegexes } }] });
-      andConditions.push({ role: { $in: [PREK_ROLES.RSO, PREK_ROLES.BM, PREK_ROLES.AOM] } });
+      andConditions.push({
+        role: { $in: [PREK_ROLES.RSO, PREK_ROLES.BM, PREK_ROLES.AOM, PREK_ROLES.FEEDBACK_TEAM] },
+      });
 
       if (role) {
         const requestedRole = normalizePrekRole(role) || role;
@@ -1522,8 +1597,8 @@ export const getUsers = async (req, res) => {
         andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
       }
     } else if (isBM) {
-      // Business Manager is strictly scoped to view AOMs under their assigned cluster(s) (never peer clusters)
-      andConditions.push({ role: PREK_ROLES.AOM });
+      // Business Manager is strictly scoped to view AOMs & Feedback Team under their assigned cluster(s) (never peer clusters)
+      andConditions.push({ role: { $in: [PREK_ROLES.AOM, PREK_ROLES.FEEDBACK_TEAM] } });
       if (reqClusters.length === 0) {
         return res.status(200).json({ success: true, total: 0, data: [] });
       }
@@ -1553,7 +1628,7 @@ export const getUsers = async (req, res) => {
         const zRegex = new RegExp(`^${escapeRegex(String(zone).trim())}$`, "i");
         andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
       }
-    } else if (isNationalHead) {
+    } else if (isNationalHead && !hasUsersViewGrant) {
       const isScopedNH =
         Boolean(req.user?.scopedToNationalHead) || Array.isArray(req.user?.zones);
       if (isScopedNH) {
@@ -1574,7 +1649,7 @@ export const getUsers = async (req, res) => {
         andConditions.push({ $or: [{ zone: zRegex }, { zones: zRegex }] });
       }
     } else {
-      // Central Admin
+      // Central Admin (or any user granted users.view)
       if (role) andConditions.push({ role: normalizePrekRole(role) || role });
       if (queryCluster) {
         const cRegex = new RegExp(`^${escapeRegex(String(queryCluster).trim())}$`, "i");
@@ -1681,10 +1756,10 @@ export const getUsers = async (req, res) => {
 export const updateUser = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_UPDATE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can update user assignments (FR-1.4).",
+        message: "Only Central (All-Activity Admin) can update user assignments (or users granted 'users.update') (FR-1.4).",
       });
     }
 
@@ -1714,12 +1789,41 @@ export const updateUser = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found." });
     }
 
+    const centralBlock = getCentralTargetBlock(req.user, user);
+    if (centralBlock) {
+      return res.status(403).json({ success: false, message: centralBlock });
+    }
+
     const targetRole = role ? normalizePrekRole(role) : user.role;
     if (role && !targetRole) {
       return res.status(400).json({
         success: false,
-        message: `Invalid role: '${role}'. Allowed Pre-K roles are: AOM, BM, RSO, National Head, Central.`,
+        message: `Invalid role: '${role}'. Allowed Pre-K roles are: AOM, BM, RSO, National Head, Central, Feedback Team.`,
       });
+    }
+
+    // Delegated editors can never promote anyone to Central
+    if (targetRole === PREK_ROLES.CENTRAL && !isCentralUser(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: Only Central administrators can assign the Central role.",
+      });
+    }
+
+    // Optional permission replacement (Central only)
+    let updatedPermissions;
+    if (req.body.permissions !== undefined) {
+      if (!isCentralUser(req.user)) {
+        return res.status(403).json({
+          success: false,
+          message: "Only Central administrators can grant permissions.",
+        });
+      }
+      const sanitized = sanitizePermissions(req.body.permissions);
+      if (sanitized.error) {
+        return res.status(400).json({ success: false, message: sanitized.error, invalid: sanitized.invalid });
+      }
+      updatedPermissions = sanitized.permissions;
     }
 
     const targetCentres = centres !== undefined
@@ -1918,6 +2022,15 @@ export const updateUser = async (req, res) => {
       }
     }
 
+    if (updatedPermissions !== undefined) {
+      user.permissions = targetRole === PREK_ROLES.CENTRAL ? [] : updatedPermissions;
+      user.permissionsUpdatedAt = new Date();
+      user.permissionsUpdatedBy = req.user?.id || null;
+    } else if (targetRole === PREK_ROLES.CENTRAL && user.permissions?.length) {
+      // Central holds every permission by role; explicit grants are redundant
+      user.permissions = [];
+    }
+
     // Password update handling (accepts password or newPassword)
     const updatedPassword = password || newPassword;
     let passwordUpdated = false;
@@ -1973,6 +2086,7 @@ export const updateUser = async (req, res) => {
         cluster: user.cluster,
         clusters: normalizeClustersList(user.cluster, user.clusters),
         centres: user.centres,
+        permissions: user.permissions || [],
         isActive: user.isActive,
         isLocked: user.isLocked,
         password: user.password ? decrypt(user.password) : "",
@@ -1996,10 +2110,10 @@ export const updateUser = async (req, res) => {
 export const unlockUser = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_STATUS)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central administrators can unlock accounts.",
+        message: "Only Central administrators can unlock accounts (or users granted 'users.status').",
       });
     }
 
@@ -2007,6 +2121,11 @@ export const unlockUser = async (req, res) => {
     const user = await User.findById(id);
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const centralBlock = getCentralTargetBlock(req.user, user);
+    if (centralBlock) {
+      return res.status(403).json({ success: false, message: centralBlock });
     }
 
     user.isLocked = false;
@@ -2064,13 +2183,20 @@ export const adminResetPassword = async (req, res) => {
     }
 
     const isSelf = req.user?.id && req.user.id.toString() === user._id.toString();
-    const isCentralAdmin = requesterRole === PREK_ROLES.CENTRAL || req.user?.role === "superAdmin";
+    const isCentralAdmin = canPerform(req.user, PERMISSIONS.USERS_RESET_PASSWORD);
 
     if (!isSelf && !isCentralAdmin) {
       return res.status(403).json({
         success: false,
-        message: "You can only reset your own password. Central administrator privileges required to reset other users' passwords.",
+        message: "You can only reset your own password. Central administrator privileges (or the 'users.reset_password' permission) are required to reset other users' passwords.",
       });
+    }
+
+    if (!isSelf) {
+      const centralBlock = getCentralTargetBlock(req.user, user);
+      if (centralBlock) {
+        return res.status(403).json({ success: false, message: centralBlock });
+      }
     }
 
     // When resetting own password, oldPassword verification is mandatory
@@ -2139,10 +2265,10 @@ export const adminResetPassword = async (req, res) => {
 export const toggleUserActivation = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_STATUS)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can activate or deactivate accounts.",
+        message: "Only Central (All-Activity Admin) can activate or deactivate accounts (or users granted 'users.status').",
       });
     }
 
@@ -2159,6 +2285,11 @@ export const toggleUserActivation = async (req, res) => {
     const user = await User.findById(id);
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const centralBlock = getCentralTargetBlock(req.user, user);
+    if (centralBlock) {
+      return res.status(403).json({ success: false, message: centralBlock });
     }
 
     user.isActive = active;
@@ -2199,10 +2330,10 @@ export const toggleUserActivation = async (req, res) => {
 export const softDeleteUser = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_DELETE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can delete user accounts.",
+        message: "Only Central (All-Activity Admin) can delete user accounts (or users granted 'users.delete').",
       });
     }
 
@@ -2214,6 +2345,11 @@ export const softDeleteUser = async (req, res) => {
 
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found or already deleted." });
+    }
+
+    const centralBlock = getCentralTargetBlock(req.user, user);
+    if (centralBlock) {
+      return res.status(403).json({ success: false, message: centralBlock });
     }
 
     // Security: Prevent self-deletion
@@ -2288,7 +2424,8 @@ export const getDeletedUsers = async (req, res) => {
     if (
       requesterRole !== PREK_ROLES.CENTRAL &&
       requesterRole !== PREK_ROLES.NATIONAL_HEAD &&
-      req.user?.role !== "superAdmin"
+      req.user?.role !== "superAdmin" &&
+      !canPerform(req.user, PERMISSIONS.USERS_DELETE)
     ) {
       return res.status(403).json({
         success: false,
@@ -2393,10 +2530,10 @@ export const getDeletedUsers = async (req, res) => {
 export const restoreUser = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.USERS_DELETE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can restore deleted user accounts.",
+        message: "Only Central (All-Activity Admin) can restore deleted user accounts (or users granted 'users.delete').",
       });
     }
 
@@ -2407,6 +2544,11 @@ export const restoreUser = async (req, res) => {
         success: false,
         message: "Deleted user not found with ID: " + id,
       });
+    }
+
+    const centralBlock = getCentralTargetBlock(req.user, user);
+    if (centralBlock) {
+      return res.status(403).json({ success: false, message: centralBlock });
     }
 
     const targetUsername = (user.originalUsername || user.username.replace(/^deleted_\d+_/, "")).toLowerCase().trim();
@@ -2565,6 +2707,177 @@ export const restoreUser = async (req, res) => {
     });
   } catch (err) {
     console.error("RESTORE USER ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * Permission catalog: every permission Central can grant to individual users.
+ * Central only.
+ */
+export const getPermissionCatalog = async (req, res) => {
+  if (!isCentralUser(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: "Only Central administrators can manage user permissions.",
+    });
+  }
+  return res.status(200).json({
+    success: true,
+    total: PERMISSION_CATALOG.length,
+    data: PERMISSION_CATALOG,
+  });
+};
+
+/**
+ * Current permission grants for one user. Central only (users may also view their own).
+ */
+export const getUserPermissions = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const isSelf = req.user?.id && String(req.user.id) === String(id);
+    if (!isCentralUser(req.user) && !isSelf) {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central administrators can view other users' permissions.",
+      });
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: `Invalid user ID: '${id}'.` });
+    }
+
+    const user = await User.findById(id)
+      .select("name username email role permissions permissionsUpdatedAt permissionsUpdatedBy isDeleted")
+      .populate("permissionsUpdatedBy", "name username")
+      .lean();
+    if (!user || user.isDeleted) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    const isCentralTarget = isCentralUser(user);
+    return res.status(200).json({
+      success: true,
+      data: {
+        id: user._id,
+        name: user.name,
+        username: user.username,
+        role: user.role,
+        // Central holds every permission by role
+        hasAllPermissions: isCentralTarget,
+        permissions: isCentralTarget ? [...ALL_PERMISSION_KEYS] : user.permissions || [],
+        permissionsUpdatedAt: user.permissionsUpdatedAt || null,
+        permissionsUpdatedBy: user.permissionsUpdatedBy || null,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * Grant / revoke permissions for one user. Central only.
+ * Body (either form):
+ *  - { permissions: [...] }           -> replace the full list (empty array revokes all)
+ *  - { grant: [...], revoke: [...] }  -> add and/or remove specific permissions
+ */
+export const updateUserPermissions = async (req, res) => {
+  try {
+    if (!isCentralUser(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central administrators can grant or revoke user permissions.",
+      });
+    }
+
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: `Invalid user ID: '${id}'.` });
+    }
+
+    const { permissions, grant, revoke } = req.body || {};
+    if (permissions === undefined && grant === undefined && revoke === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide 'permissions' (full list) or 'grant' / 'revoke' arrays.",
+      });
+    }
+
+    const user = await User.findOne({ _id: id, isDeleted: { $ne: true } });
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+    if (isCentralUser(user)) {
+      return res.status(400).json({
+        success: false,
+        message: "Central administrators already hold every permission by role; nothing to grant.",
+      });
+    }
+
+    const previous = [...(user.permissions || [])];
+    let next;
+
+    if (permissions !== undefined) {
+      const sanitized = sanitizePermissions(permissions);
+      if (sanitized.error) {
+        return res.status(400).json({ success: false, message: sanitized.error, invalid: sanitized.invalid });
+      }
+      next = sanitized.permissions;
+    } else {
+      const toGrant = sanitizePermissions(grant);
+      if (toGrant.error) {
+        return res.status(400).json({ success: false, message: toGrant.error, invalid: toGrant.invalid });
+      }
+      const toRevoke = sanitizePermissions(revoke);
+      if (toRevoke.error) {
+        return res.status(400).json({ success: false, message: toRevoke.error, invalid: toRevoke.invalid });
+      }
+      const set = new Set(previous);
+      toGrant.permissions.forEach((p) => set.add(p));
+      toRevoke.permissions.forEach((p) => set.delete(p));
+      next = Array.from(set);
+    }
+
+    user.permissions = next;
+    user.permissionsUpdatedAt = new Date();
+    user.permissionsUpdatedBy = req.user?.id || null;
+    await user.save();
+
+    // Force the user's next request to reload permissions from the database
+    invalidateAuthCacheIds(user._id);
+
+    const granted = next.filter((p) => !previous.includes(p));
+    const revoked = previous.filter((p) => !next.includes(p));
+
+    await recordAuditLog({
+      req,
+      action: "USER_PERMISSIONS_UPDATED",
+      entityType: "User",
+      entityId: user._id,
+      details: {
+        targetUsername: user.username,
+        role: user.role,
+        previousPermissions: previous,
+        permissions: next,
+        granted,
+        revoked,
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Permissions for ${user.username} updated successfully.`,
+      data: {
+        id: user._id,
+        name: user.name,
+        username: user.username,
+        role: user.role,
+        permissions: next,
+        granted,
+        revoked,
+        permissionsUpdatedAt: user.permissionsUpdatedAt,
+      },
+    });
+  } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 };

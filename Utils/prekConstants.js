@@ -29,6 +29,7 @@ export const PREK_ROLES = Object.freeze({
   RSO: "RSO",                     // Regional Safety Officer (~4 users)
   NATIONAL_HEAD: "National Head", // National Head (~3 users)
   CENTRAL: "Central",             // Central / Software Super Admin (~2 users)
+  FEEDBACK_TEAM: "Feedback Team", // Feedback Team member, scoped to assigned centre(s) (any number per centre)
 });
 
 /**
@@ -62,6 +63,13 @@ const ROLE_ALIASES = Object.freeze({
   "superadmin": PREK_ROLES.CENTRAL,
   "super admin": PREK_ROLES.CENTRAL,
   "admin": PREK_ROLES.CENTRAL,
+
+  // Feedback Team
+  "feedback team": PREK_ROLES.FEEDBACK_TEAM,
+  "feedbackteam": PREK_ROLES.FEEDBACK_TEAM,
+  "feedback_team": PREK_ROLES.FEEDBACK_TEAM,
+  "feedback-team": PREK_ROLES.FEEDBACK_TEAM,
+  "feedback": PREK_ROLES.FEEDBACK_TEAM,
 });
 
 /**

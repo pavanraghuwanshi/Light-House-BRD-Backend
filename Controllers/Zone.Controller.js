@@ -9,6 +9,7 @@ import {
   buildZoneRegexList,
 } from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import { PERMISSIONS, canPerform } from "../Utils/permissions.js";
 import {
   extractBulkRows,
   normalizeRowKeys,
@@ -25,10 +26,10 @@ import {
 export const createZone = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.ZONES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can create administrative zones.",
+        message: "Only Central (All-Activity Admin) or users granted permission can create administrative zones.",
       });
     }
 
@@ -139,10 +140,10 @@ export const createZone = async (req, res) => {
 export const bulkImportZones = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.ZONES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can bulk import administrative zones.",
+        message: "Only Central (All-Activity Admin) or users granted permission can bulk import administrative zones.",
       });
     }
 
@@ -354,7 +355,7 @@ export const getZones = async (req, res) => {
       zones.map(async (z) => {
         const zoneRegex = { $regex: `^${escapeRegex(z.name)}$`, $options: "i" };
         const centreFilter = { zone: zoneRegex, isDeleted: false };
-        if (scope.isAOM) {
+        if (scope.isCentreScoped) {
           centreFilter.name = { $in: scope.centres };
         } else if (scope.isBM) {
           centreFilter.cluster = scope.clusters.length > 0
@@ -433,7 +434,7 @@ export const getZoneById = async (req, res) => {
 
     const zoneRegex = { $regex: `^${escapeRegex(zone.name)}$`, $options: "i" };
     const centreFilter = { zone: zoneRegex, isDeleted: false };
-    if (scope.isAOM) {
+    if (scope.isCentreScoped) {
       centreFilter.name = { $in: scope.centres };
     } else if (scope.isBM) {
       centreFilter.cluster = scope.clusters.length > 0
@@ -479,10 +480,10 @@ export const getZoneById = async (req, res) => {
 export const updateZone = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.ZONES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can update administrative zones.",
+        message: "Only Central (All-Activity Admin) or users granted permission can update administrative zones.",
       });
     }
 
@@ -565,7 +566,7 @@ export const updateZone = async (req, res) => {
 export const deleteZone = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.ZONES_MANAGE)) {
       return res.status(403).json({
         success: false,
         message: "Only Central (All-Activity Admin) can remove administrative zones.",
@@ -624,7 +625,8 @@ export const getDeletedZones = async (req, res) => {
     if (
       requesterRole !== PREK_ROLES.CENTRAL &&
       requesterRole !== PREK_ROLES.NATIONAL_HEAD &&
-      req.user?.role !== "superAdmin"
+      req.user?.role !== "superAdmin" &&
+      !canPerform(req.user, PERMISSIONS.ZONES_MANAGE)
     ) {
       return res.status(403).json({
         success: false,
@@ -658,10 +660,10 @@ export const getDeletedZones = async (req, res) => {
 export const restoreZone = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.ZONES_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can restore deleted zones.",
+        message: "Only Central (All-Activity Admin) or users granted permission can restore deleted zones.",
       });
     }
 

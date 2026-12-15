@@ -12,6 +12,7 @@ import {
   buildZoneRegexList,
 } from "../Utils/roleResolver.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import { PERMISSIONS, canPerform } from "../Utils/permissions.js";
 import {
   extractBulkRows,
   normalizeRowKeys,
@@ -29,10 +30,10 @@ import {
 export const createCluster = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can create administrative clusters.",
+        message: "Only Central (All-Activity Admin) or users granted permission can create administrative clusters.",
       });
     }
 
@@ -151,10 +152,10 @@ export const createCluster = async (req, res) => {
 export const bulkImportClusters = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can bulk import administrative clusters.",
+        message: "Only Central (All-Activity Admin) or users granted permission can bulk import administrative clusters.",
       });
     }
 
@@ -375,7 +376,7 @@ export const getClusters = async (req, res) => {
         if (scope.zone) {
           andConditions.push({ zone: { $regex: `^${escapeRegex(scope.zone)}$`, $options: "i" } });
         }
-      } else if (scope.isAOM) {
+      } else if (scope.isCentreScoped) {
         if (!scope.cluster) {
           return res.status(200).json({ success: true, total: 0, data: [] });
         }
@@ -460,7 +461,7 @@ export const getClusters = async (req, res) => {
       let centresInCluster = clusterCentresMap.get(c.name.toLowerCase()) || [];
 
       // Strict peer isolation for AOM: only see own assigned centres (never peer AOM centres)
-      if (scope.isAOM) {
+      if (scope.isCentreScoped) {
         const ownCentresLower = new Set(scope.centres.map((cnt) => cnt.toLowerCase()));
         centresInCluster = centresInCluster.filter((cnt) => ownCentresLower.has(cnt.toLowerCase()));
       }
@@ -468,7 +469,7 @@ export const getClusters = async (req, res) => {
       // Find all AOMs who manage any centre in this cluster (for AOM, never leak peer AOMs)
       const aomsInCluster = activeAOMs
         .filter((aom) => {
-          if (scope.isAOM && String(aom._id) !== String(req.user?.id)) return false;
+          if (scope.isCentreScoped && String(aom._id) !== String(req.user?.id)) return false;
           return (
             Array.isArray(aom.centres) &&
             aom.centres.some((cnt) => centresInCluster.includes(cnt))
@@ -541,7 +542,7 @@ export const getClusterById = async (req, res) => {
           message: `Access denied: You can only view your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
         });
       }
-      if (scope.isAOM && (!scope.cluster || cluster.name.toLowerCase() !== scope.cluster.toLowerCase())) {
+      if (scope.isCentreScoped && (!scope.cluster || cluster.name.toLowerCase() !== scope.cluster.toLowerCase())) {
         return res.status(403).json({
           success: false,
           message: `Access denied: You can only view your assigned cluster (${scope.cluster || "None"}).`,
@@ -565,7 +566,7 @@ export const getClusterById = async (req, res) => {
       cluster: { $regex: `^${escapeRegex(cluster.name)}$`, $options: "i" },
       isDeleted: false,
     };
-    if (scope.isAOM) {
+    if (scope.isCentreScoped) {
       centreFilter.name = { $in: scope.centres };
     }
 
@@ -583,7 +584,7 @@ export const getClusterById = async (req, res) => {
       isActive: true,
       isDeleted: { $ne: true },
     };
-    if (scope.isAOM) {
+    if (scope.isCentreScoped) {
       aomFilter._id = req.user?.id;
     }
 
@@ -656,7 +657,7 @@ export const getClusterAOMs = async (req, res) => {
           message: `Access denied: You can only view AOMs under your assigned cluster(s) (${scope.clusters.join(", ") || "None"}).`,
         });
       }
-      if (scope.isAOM) {
+      if (scope.isCentreScoped) {
         return res.status(403).json({
           success: false,
           message: "Access denied: Area Operations Managers cannot view peer AOM listings.",
@@ -703,10 +704,10 @@ export const getClusterAOMs = async (req, res) => {
 export const updateCluster = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can update administrative clusters.",
+        message: "Only Central (All-Activity Admin) or users granted permission can update administrative clusters.",
       });
     }
 
@@ -805,7 +806,7 @@ export const updateCluster = async (req, res) => {
 export const deleteCluster = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)) {
       return res.status(403).json({
         success: false,
         message: "Only Central (All-Activity Admin) can remove administrative clusters.",
@@ -873,7 +874,8 @@ export const getDeletedClusters = async (req, res) => {
     if (
       requesterRole !== PREK_ROLES.CENTRAL &&
       requesterRole !== PREK_ROLES.NATIONAL_HEAD &&
-      req.user?.role !== "superAdmin"
+      req.user?.role !== "superAdmin" &&
+      !canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)
     ) {
       return res.status(403).json({
         success: false,
@@ -908,10 +910,10 @@ export const getDeletedClusters = async (req, res) => {
 export const restoreCluster = async (req, res) => {
   try {
     const requesterRole = normalizePrekRole(req.user?.role);
-    if (requesterRole !== PREK_ROLES.CENTRAL && req.user?.role !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.CLUSTERS_MANAGE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can restore deleted clusters.",
+        message: "Only Central (All-Activity Admin) or users granted permission can restore deleted clusters.",
       });
     }
 

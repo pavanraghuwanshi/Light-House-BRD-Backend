@@ -14,6 +14,8 @@ To maintain child safety, strict accountability, data privacy, and timely escala
 2. **Horizontal Peer Isolation:** Same-level peers (AOM vs AOM, BM vs BM) can **never** see or modify each other's incident reports.
 3. **1-AOM-per-Centre Rule:** A single pre-K centre can **never** be assigned to multiple AOMs.
 4. **Role-Enforced Case Closure Matrix:** Frontline managers cannot close severe safety cases. POCSO and Corporal Punishment are **mandatorily Critical** and can **only** be resolved by Central Admin.
+5. **Feedback Team role:** Centre-level staff who can view and report incidents for their assigned centres (see [Section 3](#3-the-6-roles-scope-permissions--responsibilities)).
+6. **Per-User Permissions:** Central Admin can grant any individual user (any role) extra permissions on top of their role (see [Section 13](#13-per-user-permission-system-central-admin-grants)).
 
 ---
 
@@ -62,7 +64,7 @@ To maintain child safety, strict accountability, data privacy, and timely escala
 
 ---
 
-## 3. The 5 Roles: Scope, Permissions & Responsibilities
+## 3. The 6 Roles: Scope, Permissions & Responsibilities
 
 | Tier | Role Name (`role`) | Approx Users | Assigned Scope | Key Responsibilities & Permissions | Case Closure Authority |
 |:---:|---|:---:|---|---|---|
@@ -70,7 +72,14 @@ To maintain child safety, strict accountability, data privacy, and timely escala
 | **2** | **Business Manager (`BM`)** | ~25 | Cluster of areas within a zone (~70–100 centres) | Supervises 2–3 AOMs. Owns & resolves **Medium-severity** cases; reviews weekly Low incident logs. | **Low, Medium** |
 | **3** | **Regional Safety Officer (`RSO`)** | ~4 | Full Zone (e.g. West, North) (~500 centres) | Leads child-safety investigations; owns **High-severity** cases; accesses Zone Overview Dashboard (`/api/incident-stats`). | **Low, Medium, High** |
 | **4** | **National Head (`National Head`)** | ~3 | National (All 5 zones, 23 states) | Executive oversight. Accesses National Dashboard (`/api/national-dashboard`); monitors rate bands & States to Watch; can reassign cases. | **All Severities** |
-| **5** | **Central Admin (`Central`)** | ~2 | National (Full Software Control) | Software Super Admin. User administration (`POST /api/users`, `PUT /api/users/:id`); unlocks accounts; audit trail access; owns and resolves **Critical** cases (POCSO & Corporal Punishment). | **All Severities (Sole closer of Critical)** |
+| **5** | **Central Admin (`Central`)** | ~2 | National (Full Software Control) | Software Super Admin. User administration (`POST /api/users`, `PUT /api/users/:id`); unlocks accounts; audit trail access; owns and resolves **Critical** cases (POCSO & Corporal Punishment). Grants per-user permissions. | **All Severities (Sole closer of Critical)** |
+| — | **Feedback Team (`Feedback Team`)** | Any number per centre | Own assigned centre(s) only (same data scope as AOM) | Views incidents and dashboards for their centres; **reports** incidents for their centres. Cannot edit, change status of, or close incidents unless Central grants `incidents.update` / `incidents.close_any`. Cannot list users. | **None** (unless granted `incidents.close_any`) |
+
+> **Role string for API calls:** send `"role": "Feedback Team"`. The backend also accepts `feedback team`, `feedback_team`, `feedbackteam` and `feedback` and stores them as `"Feedback Team"`.
+>
+> **Who sees Feedback Team users in `GET /api/users`:** Central, National Head, RSO (own zone) and BM (own cluster).
+>
+> **Any role can receive extra permissions from Central.** The table above is the default behaviour; see [Section 13](#13-per-user-permission-system-central-admin-grants).
 
 ---
 
@@ -85,6 +94,7 @@ To maintain child safety, strict accountability, data privacy, and timely escala
 ### 4.2 1-AOM-per-Centre Mutual Exclusivity Rule
 To guarantee horizontal peer isolation:
 - **A single centre can have only ONE active AOM.**
+- This rule does **not** apply to Feedback Team: a centre can have any number of Feedback Team members, and a Feedback Team member can share a centre with its AOM.
 - If Central Admin tries to assign `Bandra Centre` to AOM 2 when it is already assigned to AOM 1, the backend rejects it with **HTTP 400 Bad Request**:
   ```json
   {
@@ -109,6 +119,8 @@ To guarantee horizontal peer isolation:
 | **High** | Unsubstantiated Claims | `RSO` | **24 hours** | Lead investigation directly, initiate parent communication, notify National Head & Central. | `RSO`, `National Head`, `Central` |
 | **Critical** | **POCSO, Corporal Punishment** | `Central` | **2 hours (immediate)** | Mandatory / statutory reporting triggered. Simultaneous notification to RSO, National Head & Central. | **`Central` only** |
 
+> **Permission override:** a user granted `incidents.close_any` by Central can close incidents of **any** severity regardless of role. Feedback Team is not in any closure list by default.
+
 ### 5.2 Mandatory Critical (Non-Downgradable Rule)
 - **POCSO** and **Corporal Punishment** are classified as **Critical** by law and system policy.
 - **No user (not even Central Admin)** can downgrade POCSO or Corporal Punishment to High, Medium, or Low.
@@ -124,7 +136,9 @@ To guarantee horizontal peer isolation:
 
 ## 6. How Central Admin Creates Accounts (`POST /api/users`)
 
-Only **Central Admin (`Central`)** can provision accounts.
+Only **Central Admin (`Central`)** can provision accounts, or a user Central has granted `users.create`. Users with a delegated `users.create` **cannot** create `Central` accounts (HTTP 403).
+
+**Optional `permissions` field (Central only):** any create payload may include `"permissions": ["users.view", ...]` to grant permissions at creation. Non-Central requesters sending this field get HTTP 403.
 
 ### 6.1 Creating an Area Operations Manager (AOM)
 An AOM requires a list of **unique centres** they manage:
@@ -201,6 +215,30 @@ Content-Type: application/json
   "centres": []
 }
 ```
+
+### 6.5 Creating a Feedback Team Member
+A Feedback Team member requires a `zone` and at least one centre. Several Feedback Team members can be assigned the same centre:
+```http
+POST /api/users
+Authorization: Bearer <central_admin_token>
+Content-Type: application/json
+
+{
+  "name": "Neha Joshi",
+  "username": "ft_neha",
+  "password": "Password@123",
+  "email": "neha@lighthouse.com",
+  "phone": "9876543212",
+  "role": "Feedback Team",
+  "zone": "West",
+  "cluster": "Mumbai Cluster",
+  "centres": ["Bandra Centre"],
+  "permissions": ["incidents.update"]
+}
+```
+`cluster` and `permissions` are optional. Validation errors:
+- Missing zone: `"Zone is required for Feedback Team role (e.g. West, North, South, East, Central)."`
+- Missing centres: `"Centres are required for Feedback Team role (must assign at least 1 pre-K centre)."`
 
 ---
 
@@ -292,11 +330,14 @@ If multiple fields are missing (e.g. both `email` and `phone`):
 
 ## 8. Summary Checklist for Frontend Integrators
 
-- **Logging in (`POST /auth/login`):** Returns `accessToken` (15 minutes) and `refreshToken` (30 days).
+- **Logging in (`POST /auth/login`):** Returns `accessToken` (15 minutes), `refreshToken` (30 days), `role`, and `permissions` (array of granted permission keys). Store `role` + `permissions` to show/hide UI (see [Section 13.5](#135-frontend-showing--hiding-ui)).
 - **Session Refresh (`POST /auth/refresh-token`):** Pass `{ "refreshToken": "..." }` when access token expires (`code: "TOKEN_EXPIRED"`).
 - **Listing Users (`GET /api/users`):** Central Admin and National Head can view all provisioned users, including their plain-text decrypted passwords.
 - **Updating Users (`PUT /api/users/:id`):** Central Admin can update name, email, password, role, zone, cluster, centres, and active status.
 - **Reporting Incidents (`POST /api/add-incident`):** Any authenticated user logs an incident in their centre; Case ID (`INC-YYYYMMDD-XXXX`) and SLA deadline are generated automatically.
+- **Feedback Team:** add `"Feedback Team"` to role dropdowns and role filters. Hide incident edit / status / close buttons for Feedback Team unless their `permissions` include `incidents.update` (or `incidents.close_any` for closing).
+- **Permission management screen:** Central-only. Uses `GET /api/permissions`, `GET /api/users/:id/permissions`, `PUT /api/users/:id/permissions` (see [Section 13](#13-per-user-permission-system-central-admin-grants)).
+- **Always handle HTTP 403:** the backend is the source of truth. Hiding buttons is only for UX; show the returned `message` if a 403 occurs.
 
 ---
 
@@ -519,3 +560,155 @@ The incident reporting system (`GET /api/get-incidents` and `GET /api/incident-r
   ]
 }
 ```
+
+---
+
+## 13. Per-User Permission System (Central Admin Grants)
+
+Central Admin can give **any user of any role** (AOM, BM, RSO, National Head, Feedback Team) extra permissions **without changing their role**. A granted permission unlocks that action for that one user only.
+
+- `Central` / `superAdmin` already hold **every** permission by role; they never need grants and cannot be given any.
+- **Only Central** can grant or revoke permissions. This ability can never be delegated.
+- Changes apply on the user's **next request** (no re-login needed for the backend). The frontend should re-read permissions (re-login or refresh the user's own permissions; see 13.5) to update the UI.
+- Every grant / revoke is written to the audit log as `USER_PERMISSIONS_UPDATED`.
+
+### 13.1 Permission Catalog
+
+| Key | Group | What it unlocks |
+|---|---|---|
+| `users.view` | Users | List all users across every zone (`GET /api/users`). Passwords stay hidden unless the user is Central / National Head. |
+| `users.create` | Users | Create user accounts (`POST /api/users`). Cannot create `Central` accounts. |
+| `users.update` | Users | Edit users (`PUT /api/users/:id`). Cannot edit Central accounts or assign the `Central` role. |
+| `users.delete` | Users | Soft-delete / restore users and view the deleted list (`DELETE /api/users/:id`, `PUT /api/users/:id/restore`, `GET /api/users/deleted`). |
+| `users.status` | Users | Activate / deactivate / unlock (`PUT /api/users/:id/status`, `PUT /api/users/:id/unlock`). |
+| `users.reset_password` | Users | Reset other users' passwords without their old password (`PUT /api/users/:id/reset-password`, `POST /auth/reset-password` with `userId`). |
+| `users.bulk_import` | Users | Bulk import RSOs / BMs (`POST /api/users/bulk-import-rso`, `POST /api/users/bulk-import-bm`). |
+| `zones.manage` | Master Data | Create / edit / delete / restore / bulk import zones, view deleted zones. |
+| `clusters.manage` | Master Data | Create / edit / delete / restore / bulk import clusters, view deleted clusters. |
+| `centres.manage` | Master Data | Create / edit / delete / restore centres, view deleted centres. |
+| `data.view_all` | Incidents | National data scope: incidents, dashboards, zones, clusters and centres across **all** zones (instead of the role's own area). Role-based closure limits still apply. |
+| `incidents.update` | Incidents | Edit incidents and change their status (`PUT /api/update-incident/:id`, `PUT /api/update-incident-status/:id`). **Only Feedback Team needs this**; other roles can already edit incidents in their own scope. |
+| `incidents.close_any` | Incidents | Close incidents of **any** severity, overriding the escalation-matrix closure rule (Section 5). |
+| `incidents.delete` | Incidents | Permanently delete incidents (`DELETE /api/delete-incident/:id`). |
+| `audit_logs.view` | Incidents | View the audit trail (`GET /api/audit-logs`). |
+
+**Safety rule:** a user holding any delegated user-management permission can **never** act on a Central account (edit, delete, restore, deactivate, unlock, reset password) and can never create or promote anyone to `Central`. These attempts return HTTP 403: `"Access denied: Only Central administrators can manage Central accounts."`
+
+### 13.2 Get the Permission Catalog (Central only)
+Use this to build the permission checkboxes; don't hard-code the list.
+```http
+GET /api/permissions
+Authorization: Bearer <central_admin_token>
+```
+```json
+{
+  "success": true,
+  "total": 15,
+  "data": [
+    { "key": "users.view", "group": "Users", "description": "List all users across every zone (passwords stay hidden)." },
+    { "key": "users.create", "group": "Users", "description": "Create user accounts (cannot create Central accounts)." }
+  ]
+}
+```
+
+### 13.3 Get One User's Permissions
+Central can read anyone's; every user can read their **own** (useful to refresh the UI after a grant).
+```http
+GET /api/users/:id/permissions
+Authorization: Bearer <token>
+```
+```json
+{
+  "success": true,
+  "data": {
+    "id": "665f1c...",
+    "name": "BM Siddharth",
+    "username": "bm_siddharth",
+    "role": "BM",
+    "hasAllPermissions": false,
+    "permissions": ["users.view", "audit_logs.view"],
+    "permissionsUpdatedAt": "2026-12-15T09:30:00.000Z",
+    "permissionsUpdatedBy": { "_id": "665e...", "name": "Central Admin", "username": "central" }
+  }
+}
+```
+For a Central user, `hasAllPermissions` is `true` and `permissions` lists every key.
+
+### 13.4 Grant / Revoke Permissions (Central only)
+`PUT /api/users/:id/permissions` accepts **either** form:
+
+**Replace the full list** (recommended for a checkbox screen; `[]` revokes everything):
+```json
+{ "permissions": ["users.view", "users.create", "audit_logs.view"] }
+```
+
+**Add / remove specific keys:**
+```json
+{ "grant": ["incidents.close_any"], "revoke": ["users.create"] }
+```
+
+Success response:
+```json
+{
+  "success": true,
+  "message": "Permissions for bm_siddharth updated successfully.",
+  "data": {
+    "id": "665f1c...",
+    "name": "BM Siddharth",
+    "username": "bm_siddharth",
+    "role": "BM",
+    "permissions": ["users.view", "audit_logs.view", "incidents.close_any"],
+    "granted": ["incidents.close_any"],
+    "revoked": ["users.create"],
+    "permissionsUpdatedAt": "2026-12-15T09:30:00.000Z"
+  }
+}
+```
+
+Errors:
+| HTTP | When | Message |
+|---|---|---|
+| 400 | Unknown permission key | `"Invalid permission(s): make.me.admin. Allowed: users.view, ..."` (also returns `invalid: [...]`) |
+| 400 | No `permissions` / `grant` / `revoke` in body | `"Provide 'permissions' (full list) or 'grant' / 'revoke' arrays."` |
+| 400 | Target user is Central | `"Central administrators already hold every permission by role; nothing to grant."` |
+| 403 | Requester is not Central | `"Only Central administrators can grant or revoke user permissions."` |
+| 404 | User not found / deleted | `"User not found."` |
+
+Permission keys are case-insensitive and trimmed (`" USERS.VIEW "` → `users.view`). Duplicates are removed.
+
+`permissions` is also accepted in `POST /api/users` and `PUT /api/users/:id` bodies (Central only), and returned on each user object from `GET /api/users`.
+
+### 13.5 Frontend: Showing / Hiding UI
+Login (`POST /auth/login`) returns the user's grants:
+```json
+{
+  "success": true,
+  "accessToken": "...",
+  "role": "BM",
+  "permissions": ["users.view", "audit_logs.view"]
+}
+```
+
+Suggested helper:
+```js
+const isCentral = (user) => user.role === "Central" || user.role === "superAdmin";
+const can = (user, permission) => isCentral(user) || (user.permissions || []).includes(permission);
+
+// Examples
+can(user, "users.create");      // show "Add User" button
+can(user, "audit_logs.view");   // show Audit Logs menu
+can(user, "zones.manage");      // show zone create/edit/delete actions
+```
+
+Role defaults still apply without any grant. For example, RSO / BM can already list users in their area, and every role except Feedback Team can already edit incidents in its scope. So combine role checks with `can()`:
+```js
+const canEditIncident = (user) =>
+  user.role !== "Feedback Team" || can(user, "incidents.update");
+```
+
+**Keeping the UI in sync:** after Central changes a user's permissions, that user's backend access updates immediately, but their stored `permissions` in the frontend only update on next login. To refresh without re-login, call `GET /api/users/<ownId>/permissions` (e.g. on app load or page focus).
+
+**Permission management screen (Central only):**
+1. Load `GET /api/permissions` → render checkboxes grouped by `group`.
+2. Load `GET /api/users/:id/permissions` → pre-tick the user's current keys (disable the screen if `hasAllPermissions` is `true`).
+3. Save with `PUT /api/users/:id/permissions` and `{ "permissions": [ticked keys] }`.

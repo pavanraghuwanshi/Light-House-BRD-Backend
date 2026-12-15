@@ -14,6 +14,9 @@ import {
   toggleUserActivation,
   refreshTokenHandler,
   logoutUser,
+  getPermissionCatalog,
+  getUserPermissions,
+  updateUserPermissions,
 } from '../Controllers/User.Controller.js';
 import authenticateUser from '../Middleware/authMiddleware.js';
 
@@ -59,6 +62,11 @@ router.put("/users/:id/reset-password", authenticateUser, adminResetPassword);
 
 // FR-1.4: Activate / Deactivate Account
 router.put("/users/:id/status", authenticateUser, toggleUserActivation);
+
+// Per-user permission grants (Central Admin Only)
+router.get("/permissions", authenticateUser, getPermissionCatalog);
+router.get("/users/:id/permissions", authenticateUser, getUserPermissions);
+router.put("/users/:id/permissions", authenticateUser, updateUserPermissions);
 
 export default router;
 

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { dbConnections } from "../Database/db.js";
 import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
+import { ALL_PERMISSION_KEYS } from "../Utils/permissions.js";
 
 /**
  * Pre-K Portal User Schema (BRD v1.1 Section 5 & Section 6.1)
@@ -10,6 +11,9 @@ import { PREK_ROLES, normalizePrekRole } from "../Utils/prekConstants.js";
  * - Regional Safety Officer (RSO) (~4 users)
  * - National Head (~3 users)
  * - Central (All-Activity Admin) (~2 users)
+ * - Feedback Team (scoped to assigned centre(s); a centre may have several)
+ *
+ * `permissions` holds extra capabilities granted per user by Central (see Utils/permissions.js).
  */
 const userSchema = new mongoose.Schema(
   {
@@ -51,6 +55,7 @@ const userSchema = new mongoose.Schema(
         PREK_ROLES.RSO,
         PREK_ROLES.NATIONAL_HEAD,
         PREK_ROLES.CENTRAL,
+        PREK_ROLES.FEEDBACK_TEAM,
       ],
       set: (val) => normalizePrekRole(val) || val,
       index: true,
@@ -92,6 +97,20 @@ const userSchema = new mongoose.Schema(
     isActive: {
       type: Boolean,
       default: true,
+    },
+    // Extra permissions granted to this user by Central (on top of their role)
+    permissions: {
+      type: [{ type: String, enum: ALL_PERMISSION_KEYS }],
+      default: [],
+    },
+    permissionsUpdatedAt: {
+      type: Date,
+      default: null,
+    },
+    permissionsUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
     },
     // FR-1.6: Account Lockout Fields
     failedLoginAttempts: {

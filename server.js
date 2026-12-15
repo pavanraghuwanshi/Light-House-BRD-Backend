@@ -4,6 +4,7 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import dotenv from "dotenv";
 import compression from "compression";
+import fs from "fs";
 import { dbConnections } from "./Database/db.js";
 import authRoute from "./Routes/auth.route.js";
 import userRoute from "./Routes/user.route.js";
@@ -23,8 +24,36 @@ app.use(compression());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
-app.use(cors());
-app.use("/uploads", express.static("uploads"));
+
+// Enable CORS for all origins, methods, headers, and credentials
+const corsOptions = {
+  origin: (origin, callback) => callback(null, true),
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+  allowedHeaders: ["*"],
+  exposedHeaders: ["*"],
+  optionsSuccessStatus: 200,
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
+
+// Ensure uploads directory exists
+if (!fs.existsSync("uploads")) {
+  fs.mkdirSync("uploads", { recursive: true });
+}
+
+// Serve static uploads with unrestricted cross-origin access
+app.use(
+  "/uploads",
+  cors(corsOptions),
+  express.static("uploads", {
+    setHeaders: (res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    },
+  })
+);
 
 // Health Check
 app.get("/", (req, res) => {

@@ -42,6 +42,25 @@ import {
   getRateBand,
 } from "../Utils/prekConstants.js";
 import recordAuditLog from "../Utils/auditLogger.js";
+import {
+  PERMISSIONS,
+  canPerform,
+  canUserCloseIncident,
+} from "../Utils/permissions.js";
+
+/**
+ * Feedback Team can view and report incidents by default; editing or changing
+ * status requires Central to grant them `incidents.update`. Other roles unchanged.
+ */
+const denyFeedbackTeamEdit = (req, res) => {
+  if (normalizePrekRole(req.user?.role) !== PREK_ROLES.FEEDBACK_TEAM) return false;
+  if (canPerform(req.user, PERMISSIONS.INCIDENTS_UPDATE)) return false;
+  res.status(403).json({
+    success: false,
+    message: "Permission denied: Feedback Team members need the 'incidents.update' permission from Central to edit incidents.",
+  });
+  return true;
+};
 
 /**
  * Dynamically resolves BM cluster centres from Centre Master so BM queries
@@ -199,11 +218,11 @@ export const addIncident = async (req, res) => {
         }
       }
 
-      if (scope.isAOM) {
+      if (scope.isCentreScoped) {
         if (scope.centres.length === 0) {
           return res.status(403).json({
             success: false,
-            message: "Access denied: Your AOM account has no assigned centres.",
+            message: "Access denied: Your account has no assigned centres.",
           });
         }
         const isOwnCentre = scope.centres.some(
@@ -225,7 +244,7 @@ export const addIncident = async (req, res) => {
 
     // If reporting with Closed status, verify user role closure authorization (FR-7.2)
     if (isClosed) {
-      const canClose = canRoleCloseIncident(user.role, finalSeverity);
+      const canClose = canUserCloseIncident(user, finalSeverity);
       if (!canClose) {
         return res.status(403).json({
           success: false,
@@ -633,6 +652,7 @@ export const getIncidentReports = async (req, res) => {
  */
 export const updateIncidentStatus = async (req, res) => {
   try {
+    if (denyFeedbackTeamEdit(req, res)) return;
     const { id } = req.params;
     const { status, remarks, closureDate } = req.body;
 
@@ -663,7 +683,7 @@ export const updateIncidentStatus = async (req, res) => {
     // FR-7.2 RBAC Check
     if (isClosing) {
       const userRole = req.user?.role;
-      const canClose = canRoleCloseIncident(userRole, incident.severity);
+      const canClose = canUserCloseIncident(req.user, incident.severity);
 
       if (!canClose) {
         const escalation = getEscalationDetails(incident.severity);
@@ -737,6 +757,7 @@ export const updateIncidentStatus = async (req, res) => {
  */
 export const updateIncident = async (req, res) => {
   try {
+    if (denyFeedbackTeamEdit(req, res)) return;
     const { id } = req.params;
 
     const query = mongoose.Types.ObjectId.isValid(id)
@@ -756,7 +777,7 @@ export const updateIncident = async (req, res) => {
       delete req.body.zone;
       delete req.body.region;
       delete req.body.cluster;
-      if (scope.isAOM) {
+      if (scope.isCentreScoped) {
         delete req.body.centreName;
         delete req.body.schoolName;
       }
@@ -843,7 +864,7 @@ export const updateIncident = async (req, res) => {
       if (isClosing) {
         const targetSeverity = req.body.severity || existingIncident.severity;
         const userRole = req.user?.role;
-        const canClose = canRoleCloseIncident(userRole, targetSeverity);
+        const canClose = canUserCloseIncident(req.user, targetSeverity);
 
         if (!canClose) {
           const escalation = getEscalationDetails(targetSeverity);
@@ -942,12 +963,10 @@ export const updateIncident = async (req, res) => {
  */
 export const deleteIncident = async (req, res) => {
   try {
-    const rawRole = req.user?.role;
-    const prekRole = normalizePrekRole(rawRole);
-    if (prekRole !== PREK_ROLES.CENTRAL && rawRole !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.INCIDENTS_DELETE)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central (All-Activity Admin) can delete incidents.",
+        message: "Only Central (All-Activity Admin) or users granted 'incidents.delete' can delete incidents.",
       });
     }
 
@@ -1218,13 +1237,10 @@ export const getEscalationMatrixReference = async (req, res) => {
  */
 export const getAuditLogs = async (req, res) => {
   try {
-    const rawRole = req.user?.role;
-    const prekRole = normalizePrekRole(rawRole);
-
-    if (prekRole !== PREK_ROLES.CENTRAL && rawRole !== "superAdmin") {
+    if (!canPerform(req.user, PERMISSIONS.AUDIT_LOGS_VIEW)) {
       return res.status(403).json({
         success: false,
-        message: "Only Central administrators can view audit logs (FR-1.5).",
+        message: "Only Central administrators or users granted 'audit_logs.view' can view audit logs (FR-1.5).",
       });
     }
 
