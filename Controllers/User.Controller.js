@@ -1576,6 +1576,254 @@ export const bulkImportBM = async (req, res) => {
   }
 };
 
+// POST /api/users/bulk-import-aom - Bulk Import AOMs via Excel/CSV or JSON (Central Admin Only)
+export const bulkImportAOM = async (req, res) => {
+  try {
+    if (!canPerform(req.user, PERMISSIONS.USERS_BULK_IMPORT)) {
+      return res.status(403).json({
+        success: false,
+        message: "Only Central (All-Activity Admin) can bulk import Area Operations Manager (AOM) accounts (or users granted 'users.bulk_import').",
+      });
+    }
+
+    const { rows: rawRows, isFile, error: extractError } = extractBulkRows(req, [
+      "rows",
+      "aomList",
+      "data",
+    ]);
+    if (extractError) {
+      return res.status(400).json({ success: false, message: extractError });
+    }
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No AOM rows found to import.",
+      });
+    }
+
+    const existingUsers = await User.find({})
+      .select("username email originalUsername originalEmail role centres isActive isDeleted")
+      .lean();
+
+    const activeUsernames = new Set();
+    const activeEmails = new Set();
+    const deletedUsernames = new Set();
+    const deletedEmails = new Set();
+    const activeAomCentres = new Map(); // lowerCentre -> username
+
+    for (const u of existingUsers) {
+      if (u.isDeleted) {
+        if (u.username) deletedUsernames.add(u.username.toLowerCase());
+        if (u.originalUsername) deletedUsernames.add(u.originalUsername.toLowerCase());
+        if (u.email) deletedEmails.add(u.email.toLowerCase());
+        if (u.originalEmail) deletedEmails.add(u.originalEmail.toLowerCase());
+      } else {
+        if (u.username) activeUsernames.add(u.username.toLowerCase());
+        if (u.email) activeEmails.add(u.email.toLowerCase());
+        if (u.role === PREK_ROLES.AOM && u.isActive && Array.isArray(u.centres)) {
+          u.centres.forEach((c) => {
+            const clean = String(c || "").trim();
+            if (clean) activeAomCentres.set(clean.toLowerCase(), u.username);
+          });
+        }
+      }
+    }
+
+    const created = [];
+    const failed = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const rowNum = isFile ? i + 2 : i + 1;
+      const norm = normalizeRowKeys(rawRows[i]);
+
+      const rawZone = pickRowField(norm, ["zone", "zone name", "zonename"]);
+      const rawCluster = pickRowField(norm, ["cluster", "cluster name", "clustername"]);
+      const rawCentres = pickRowField(norm, [
+        "centres",
+        "centers",
+        "centre",
+        "center",
+        "centre name",
+        "center name",
+        "centres / schools",
+        "schools",
+      ]);
+      const rawName = pickRowField(norm, [
+        "area operations manager (aom)",
+        "area operations manager",
+        "aom name",
+        "aom",
+        "name",
+      ]);
+      const rawEmail = pickRowField(norm, ["email", "email id", "email address"]);
+      const rawUsername = pickRowField(norm, ["username", "user name"]);
+      const rawPassword = pickRowField(norm, ["password", "pass"]);
+      const rawMobile = pickRowField(norm, [
+        "mobile no",
+        "mobile no.",
+        "mobile",
+        "phone",
+        "mobileno",
+        "mobile_no",
+        "contact no",
+      ]);
+
+      const cleanZone = rawZone !== undefined ? String(rawZone).trim() : "";
+      const cleanCluster = rawCluster !== undefined ? String(rawCluster).trim() : "";
+      const parsedCentres = parseDelimitedList(rawCentres);
+      const cleanName = rawName !== undefined ? String(rawName).trim() : "";
+      const cleanEmail = rawEmail !== undefined ? String(rawEmail).trim().toLowerCase() : "";
+      const cleanUsername = rawUsername !== undefined ? String(rawUsername).trim().toLowerCase() : "";
+      const cleanPassword = rawPassword !== undefined ? String(rawPassword).trim() : "";
+      const cleanMobile = rawMobile !== undefined ? String(rawMobile).trim() : "";
+
+      const missingFields = [];
+      if (!cleanZone) missingFields.push("Zone");
+      if (parsedCentres.length === 0) missingFields.push("Centres");
+      if (!cleanName) missingFields.push("Area Operations Manager (AOM)");
+      if (!cleanEmail) missingFields.push("Email");
+      if (!cleanUsername) missingFields.push("Username");
+      if (!cleanPassword) missingFields.push("Password");
+      if (!cleanMobile) missingFields.push("Mobile No");
+
+      if (missingFields.length > 0) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername || "",
+          email: cleanEmail || "",
+          centres: parsedCentres.join(", "),
+          reason: `Missing required field(s): ${missingFields.join(", ")}.`,
+        });
+        continue;
+      }
+
+      const conflictingCentres = parsedCentres.filter((c) =>
+        activeAomCentres.has(c.toLowerCase())
+      );
+      if (conflictingCentres.length > 0) {
+        const conflictDetails = conflictingCentres.map(
+          (c) => `'${c}' (managed by @${activeAomCentres.get(c.toLowerCase())})`
+        );
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          centres: parsedCentres.join(", "),
+          reason: `Centre allocation conflict: A single centre cannot have multiple AOMs. Conflicting: ${conflictDetails.join(", ")}.`,
+        });
+        continue;
+      }
+
+      if (activeUsernames.has(cleanUsername)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          centres: parsedCentres.join(", "),
+          reason: `Username '@${cleanUsername}' is already taken.`,
+        });
+        continue;
+      }
+
+      if (activeEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          centres: parsedCentres.join(", "),
+          reason: `Email '${cleanEmail}' is already registered.`,
+        });
+        continue;
+      }
+
+      if (deletedUsernames.has(cleanUsername) || deletedEmails.has(cleanEmail)) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          centres: parsedCentres.join(", "),
+          reason: "Username or email belongs to a soft-deleted account (restore it instead).",
+        });
+        continue;
+      }
+
+      try {
+        const newUser = new User({
+          name: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          phone: cleanMobile,
+          password: encrypt(cleanPassword),
+          role: PREK_ROLES.AOM,
+          zone: cleanZone,
+          zones: [cleanZone],
+          cluster: cleanCluster,
+          clusters: cleanCluster ? [cleanCluster] : [],
+          centres: parsedCentres,
+          isActive: true,
+        });
+
+        await newUser.save();
+
+        activeUsernames.add(cleanUsername);
+        activeEmails.add(cleanEmail);
+        parsedCentres.forEach((c) => activeAomCentres.set(c.toLowerCase(), cleanUsername));
+
+        created.push({
+          row: rowNum,
+          id: newUser._id,
+          name: newUser.name,
+          username: newUser.username,
+          email: newUser.email,
+          phone: newUser.phone,
+          role: newUser.role,
+          zone: newUser.zone,
+          zones: newUser.zones,
+          cluster: newUser.cluster,
+          clusters: newUser.clusters,
+          centres: newUser.centres,
+          isActive: newUser.isActive,
+        });
+      } catch (rowErr) {
+        failed.push({
+          row: rowNum,
+          username: cleanUsername,
+          email: cleanEmail,
+          centres: parsedCentres.join(", "),
+          reason: rowErr.message || "Failed to create AOM.",
+        });
+      }
+    }
+
+    await recordAuditLog({
+      req,
+      action: "USER_BULK_IMPORT_AOM",
+      entityType: "User",
+      details: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+    });
+
+    const statusCode = created.length === 0 && failed.length > 0 ? 400 : 201;
+    return res.status(statusCode).json({
+      success: created.length > 0,
+      message: `Bulk AOM import completed: ${created.length} created, ${failed.length} failed.`,
+      summary: {
+        totalRows: rawRows.length,
+        createdCount: created.length,
+        failedCount: failed.length,
+      },
+      created,
+      failed,
+    });
+  } catch (err) {
+    console.error("BULK IMPORT AOM ERROR:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 /**
  * Bulk Import Feedback Team members (Central Admin, or users granted 'users.bulk_import')
  * Accepts either:

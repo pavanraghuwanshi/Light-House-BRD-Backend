@@ -7,7 +7,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node server.js",
-    "dev": ". \"${NVM_DIR:-$HOME/.nvm}/nvm.sh\" && nvm use 22 && nodemon server.js",
+    "dev": "unset npm_config_prefix && . \"${NVM_DIR:-$HOME/.nvm}/nvm.sh\" && nvm use 22 && nodemon server.js",
     "seed:superadmin": "node scripts/seed-superadmin.js"
   },
   "keywords": [
